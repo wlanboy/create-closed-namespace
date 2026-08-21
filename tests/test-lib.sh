@@ -114,22 +114,27 @@ EOF
     kubectl wait --for=condition=Ready pod/curltest -n "$ns" --timeout=180s &>/dev/null
 }
 
-# Erwartet, dass curl aus dem Test-Pod erfolgreich ist (Exit-Code 0)
+# Erwartet, dass curl aus dem Test-Pod erfolgreich ist (Exit-Code 0). Weitere
+# Argumente nach $url werden unverändert an curl durchgereicht (z.B. "-k" für
+# Ziele mit clustereigenem/selbstsigniertem Zertifikat wie den API-Server).
 assert_curl_ok() {
-    local desc="$1" ns="$2" url="$3"
+    local desc="$1" ns="$2" url="$3"; shift 3
     if kubectl exec -n "$ns" curltest -c curl -- \
-        curl -sS --max-time 10 --connect-timeout 5 -o /dev/null "$url" &>/dev/null; then
+        curl -sS --max-time 10 --connect-timeout 5 -o /dev/null "$@" "$url" &>/dev/null; then
         pass "$desc"
     else
         fail "$desc [curl gegen $url aus Pod curltest/$ns fehlgeschlagen, sollte aber erlaubt sein]"
     fi
 }
 
-# Erwartet, dass curl aus dem Test-Pod BLOCKIERT wird (Exit-Code != 0)
+# Erwartet, dass curl aus dem Test-Pod BLOCKIERT wird (Exit-Code != 0). Weitere
+# Argumente nach $url werden unverändert an curl durchgereicht (siehe
+# assert_curl_ok) — wichtig, damit ein TLS-Zertifikatsfehler nicht fälschlich
+# als "blockiert" durchgeht, obwohl die Verbindung network-seitig durchkam.
 assert_curl_blocked() {
-    local desc="$1" ns="$2" url="$3"
+    local desc="$1" ns="$2" url="$3"; shift 3
     if kubectl exec -n "$ns" curltest -c curl -- \
-        curl -sS --max-time 10 --connect-timeout 5 -o /dev/null "$url" &>/dev/null; then
+        curl -sS --max-time 10 --connect-timeout 5 -o /dev/null "$@" "$url" &>/dev/null; then
         fail "$desc [curl gegen $url aus Pod curltest/$ns war erfolgreich, sollte aber blockiert sein]"
     else
         pass "$desc"
