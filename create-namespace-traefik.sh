@@ -41,6 +41,11 @@ fi
 # Falls der Namespace zuvor mit --istio angelegt wurde: Injection-Label wieder
 # entfernen, damit keine verwaisten Envoy-Sidecars in neue Pods injiziert werden.
 kubectl label namespace "$NAMESPACE" istio-injection- >/dev/null 2>&1 || true
+# Ebenso die ValidatingAdmissionPolicyBinding der PSA-Kompensationskontrolle aus dem
+# Istio-Modus aufräumen (siehe create-namespace-istio.sh) — sonst bleibt sie verwaist
+# an einem Namespace hängen, der inzwischen "restricted" durchsetzt und sie nicht braucht.
+kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${NAMESPACE}" \
+    --ignore-not-found >/dev/null 2>&1 || true
 
 if [[ "$EXPOSE_INGRESS" == "true" ]]; then
     echo "Erlaube eingehenden Traffic von Traefik (Namespace '$TRAEFIK_NAMESPACE')..."
