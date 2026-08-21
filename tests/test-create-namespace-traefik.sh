@@ -24,6 +24,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck disable=SC2034 # genutzt in test-lib.sh (run_create)
 CREATE="$ROOT_DIR/create-namespace.sh"
 PREFIX="cnstest-traefik"
 # shellcheck source=test-lib.sh
