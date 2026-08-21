@@ -58,6 +58,10 @@ if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1";
     assert_eq "Namespace hat PSA enforce=restricted" "restricted" \
         "$(kubectl get namespace "$NS1" -o jsonpath="{.metadata.labels['pod-security\.kubernetes\.io/enforce']}")"
     assert_get "ResourceQuota existiert" resourcequota "${NS1}-quota" -n "$NS1"
+    assert_eq "ResourceQuota begrenzt requests.ephemeral-storage" "4Gi" \
+        "$(kubectl get resourcequota "${NS1}-quota" -n "$NS1" -o jsonpath='{.spec.hard.requests\.ephemeral-storage}')"
+    assert_eq "ResourceQuota begrenzt limits.ephemeral-storage" "8Gi" \
+        "$(kubectl get resourcequota "${NS1}-quota" -n "$NS1" -o jsonpath='{.spec.hard.limits\.ephemeral-storage}')"
     assert_get "LimitRange existiert" limitrange "${NS1}-limits" -n "$NS1"
     assert_get "NetworkPolicy default-deny-all existiert" networkpolicy default-deny-all -n "$NS1"
     assert_get "NetworkPolicy allow-intra-namespace existiert" networkpolicy allow-intra-namespace -n "$NS1"
@@ -82,6 +86,15 @@ if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1";
         # ("resource 'namespaces' is not namespace scoped") — der echte Request ist
         # der verlässliche Test, nicht das SelfSubjectAccessReview-Shortcut.
         assert_kubeconfig_denied "SA darf NICHT clusterweit Namespaces auflisten (echter Request)" "$KCFG" get namespaces
+        # RBAC-Scoping (closed-namespace-admin statt eingebauter "admin"-ClusterRole,
+        # siehe create-namespace.sh): Workload-Rechte bleiben, isolationsrelevante
+        # Ressourcen sind nur noch lesbar, keine RBAC-Selbstbedienung.
+        assert_kubeconfig_ok "SA darf weiterhin Pods anlegen (Workload-Rechte erhalten)" "$KCFG" auth can-i create pods -n "$NS1"
+        assert_kubeconfig_ok "SA darf NetworkPolicies weiterhin LESEN" "$KCFG" auth can-i get networkpolicies -n "$NS1"
+        assert_kubeconfig_denied "SA darf NetworkPolicies NICHT löschen (kann eigene Isolation nicht aufheben)" "$KCFG" auth can-i delete networkpolicies -n "$NS1"
+        assert_kubeconfig_denied "SA darf ResourceQuota NICHT ändern" "$KCFG" auth can-i update resourcequotas -n "$NS1"
+        assert_kubeconfig_denied "SA darf KEINE RoleBindings anlegen (keine RBAC-Selbstbedienung)" "$KCFG" auth can-i create rolebindings -n "$NS1"
+        assert_kubeconfig_denied "SA darf KEINE Roles anlegen (keine RBAC-Selbstbedienung)" "$KCFG" auth can-i create roles -n "$NS1"
     else
         fail "kubeconfig-Datei namespaces/${NS1}.kubeconfig wurde geschrieben"
     fi
