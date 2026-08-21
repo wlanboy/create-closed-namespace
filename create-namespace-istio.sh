@@ -8,6 +8,9 @@ set -euo pipefail
 # Setzt:
 #   - istio-injection=enabled Label am Namespace
 #   - Pod Security Admission auf "privileged" herabgestuft (siehe Warnung unten!)
+#   - ValidatingAdmissionPolicy als Kompensationskontrolle für die PSA-Herabstufung
+#     (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged; NET_ADMIN/NET_RAW nur
+#     für den Istio-init-Container) — sofern vom Cluster unterstützt (K8s >= 1.30)
 #   - NetworkPolicy Egress zur Istio-Kontrollebene (istiod, 15012/15014)
 #   - NetworkPolicy Ingress vom istio-ingressgateway (nur mit expose-ingress)
 #   - PeerAuthentication (STRICT mTLS)
@@ -55,6 +58,72 @@ kubectl label namespace "$NAMESPACE" \
     pod-security.kubernetes.io/audit=privileged \
     pod-security.kubernetes.io/warn=privileged \
     --overwrite >/dev/null
+
+# Kompensationskontrolle für die PSA-Herabstufung: PSA "privileged" bedeutet KEINE
+# Durchsetzung mehr — ohne Gegenmaßnahme könnte jeder Pod in diesem Namespace
+# hostNetwork/hostPID/hostIPC/hostPath oder privilegierte Container nutzen und vom
+# Namespace auf den Node ausbrechen. ValidatingAdmissionPolicy (nativ im API-Server,
+# keine zusätzliche Komponente wie Kyverno/OPA nötig) blockt das gezielt, erlaubt
+# NET_ADMIN/NET_RAW aber weiterhin für den Istio-init-Initcontainer. Erfordert
+# Kubernetes >= 1.30 (GA) bzw. aktiviertes Feature-Gate auf älteren Versionen —
+# wird das nicht unterstützt, bleibt PSA ohne Kompensationskontrolle (Warnung unten).
+echo "Prüfe Unterstützung für ValidatingAdmissionPolicy (Kompensationskontrolle für PSA=privileged)..."
+if kubectl api-resources --api-group=admissionregistration.k8s.io 2>/dev/null | grep -q '^validatingadmissionpolicies[[:space:]]'; then
+    echo "Erstelle ValidatingAdmissionPolicy (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged;"
+    echo "NET_ADMIN/NET_RAW nur für den Istio-init-Container)..."
+    cat <<EOF | kubectl apply -f -
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: closed-namespace-istio-psa-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  validations:
+  - expression: "!has(object.spec.hostNetwork) || object.spec.hostNetwork == false"
+    message: "hostNetwork ist verboten (PSA ist im Istio-Modus auf 'privileged' herabgestuft, siehe create-namespace-istio.sh)."
+  - expression: "!has(object.spec.hostPID) || object.spec.hostPID == false"
+    message: "hostPID ist verboten (siehe create-namespace-istio.sh)."
+  - expression: "!has(object.spec.hostIPC) || object.spec.hostIPC == false"
+    message: "hostIPC ist verboten (siehe create-namespace-istio.sh)."
+  - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+    message: "hostPath-Volumes sind verboten (siehe create-namespace-istio.sh)."
+  - expression: "object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)"
+    message: "Privilegierte Container sind verboten (siehe create-namespace-istio.sh)."
+  - expression: >-
+      !has(object.spec.initContainers) || object.spec.initContainers.all(c,
+        c.name == "istio-init" || c.name == "istio-validation" ||
+        !has(c.securityContext) || !has(c.securityContext.capabilities) ||
+        !has(c.securityContext.capabilities.add) ||
+        c.securityContext.capabilities.add.all(cap, cap != "NET_ADMIN" && cap != "NET_RAW")
+      )
+    message: "NET_ADMIN/NET_RAW duerfen nur vom Istio-Init-Container ('istio-init'/'istio-validation') angefordert werden."
+EOF
+
+    cat <<EOF | kubectl apply -f -
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: closed-namespace-istio-psa-guard-$NAMESPACE
+spec:
+  policyName: closed-namespace-istio-psa-guard
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: $NAMESPACE
+EOF
+else
+    echo "WARNUNG: ValidatingAdmissionPolicy wird von diesem Cluster nicht unterstützt"
+    echo "         (Kubernetes < 1.30 oder Feature-Gate deaktiviert). PSA ist in diesem"
+    echo "         Namespace auf 'privileged' herabgestuft, OHNE Kompensationskontrolle:"
+    echo "         hostNetwork/hostPath/privileged-Pods sind hier technisch NICHT blockiert."
+fi
 
 echo "Erlaube Egress zur Istio-Kontrollebene (Namespace 'istio-system')..."
 cat <<EOF | kubectl apply -f -
@@ -185,18 +254,40 @@ EOF
     # Regel schlägt curl mit "Broken pipe" fehl, weil Envoys Upstream-Verbindung
     # blockiert wird, obwohl ServiceEntry + REGISTRY_ONLY den Zugriff erlauben).
     #
-    # Bewusst KEIN IP-Pinning (anders als create-namespace-traefik.sh): github.com
-    # u.ä. beantworten DNS-Abfragen mit wechselnden IPs aus einem Pool (z.B.
-    # 140.82.121.3 vs. .4) — Envoys eigener c-ares-Resolver löst unabhängig vom
-    # Host auf und trifft dabei oft eine ANDERE IP als eine einmalig zum Zeitpunkt
-    # der Namespace-Erstellung aufgelöste (verifiziert: einmalig gepinnte IP führte
-    # zu sporadisch fehlschlagendem curl trotz korrektem ServiceEntry). Da
-    # REGISTRY_ONLY + ServiceEntry bereits zuverlässig genau auf "$EXTERNAL_DOMAIN"
-    # einschränken (siehe Negativ-Test gegen nicht erlaubte Domains), ist eine grobe
-    # Freigabe von Port 443 hier nur noch Transport-Plumbing, keine Schwächung der
-    # eigentlichen Domain-Restriktion.
-    echo "Erlaube Egress auf Port 443/TCP (beliebiges Ziel) — die Domain-Einschränkung"
-    echo "erfolgt zuverlässig über REGISTRY_ONLY + ServiceEntry, nicht über NetworkPolicy..."
+    # IP-Pinning wie in create-namespace-traefik.sh (statt eines pauschalen
+    # 0.0.0.0/0:443): Domain-Einschränkung läuft zwar bereits zuverlässig über
+    # REGISTRY_ONLY + ServiceEntry, eine pauschale 0.0.0.0/0-Freigabe auf Port 443
+    # ist damit zwar "nur" Transport-Plumbing, aber unnötig groß als Defense-in-
+    # Depth-Schicht — sie würde auch Egress zu jedem anderen Ziel auf Port 443
+    # durchlassen (z.B. Cloud-Metadata-Endpunkte, falls dort exponiert), ohne dass
+    # ServiceEntry/REGISTRY_ONLY das auf NetworkPolicy-Ebene abfangen. Mehrfach-
+    # Auflösung + Merge wie beim Traefik-Modus schränkt das ein; WARNUNG: Domains
+    # mit rotierenden IP-Pools (z.B. github.com) können dadurch weiterhin sporadisch
+    # fehlschlagen, falls Envoys Resolver eine nicht gesampelte IP trifft — bei
+    # Bedarf Skript erneut ausführen (idempotent), siehe auch die Warnung in
+    # create-namespace-traefik.sh.
+    echo "Löse '$EXTERNAL_DOMAIN' auf, um eine IP-basierte Egress-NetworkPolicy zu bauen..."
+    RESOLVED_IPS=()
+    for _ in 1 2 3 4 5; do
+        mapfile -t -O "${#RESOLVED_IPS[@]}" RESOLVED_IPS < <(getent ahostsv4 "$EXTERNAL_DOMAIN" | awk '{print $1}')
+    done
+    mapfile -t RESOLVED_IPS < <(printf '%s\n' "${RESOLVED_IPS[@]}" | sort -u)
+    if [[ ${#RESOLVED_IPS[@]} -eq 0 ]]; then
+        echo "Fehler: '$EXTERNAL_DOMAIN' konnte nicht aufgelöst werden — keine Egress-Policy erstellt."
+        exit 1
+    fi
+    echo "  Aufgelöste IPs: ${RESOLVED_IPS[*]}"
+
+    IPBLOCK_YAML=""
+    for ip in "${RESOLVED_IPS[@]}"; do
+        IPBLOCK_YAML+="    - ipBlock:
+        cidr: ${ip}/32
+"
+    done
+
+    echo "Erlaube Egress auf die aufgelösten IPs von '$EXTERNAL_DOMAIN' (Port 443/TCP) —"
+    echo "die eigentliche Domain-Einschränkung erfolgt zuverlässig über REGISTRY_ONLY +"
+    echo "ServiceEntry, diese NetworkPolicy ist zusätzliches Defense-in-Depth..."
     cat <<EOF | kubectl apply -f -
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -209,8 +300,7 @@ spec:
   - Egress
   egress:
   - to:
-    - ipBlock:
-        cidr: 0.0.0.0/0
+$IPBLOCK_YAML
     ports:
     - protocol: TCP
       port: 443
@@ -226,6 +316,14 @@ echo "  - WICHTIG: Pod Security Admission ist hier auf 'privileged' herabgestuft
 echo "    Kopf-Kommentar dieses Skripts), weil istio-init NET_ADMIN/NET_RAW braucht und"
 echo "    weder 'restricted' noch 'baseline' das zulassen. Die Isolation dieses Namespace"
 echo "    hängt also VOLLSTÄNDIG an mTLS/AuthorizationPolicy/Sidecar, nicht an PSA."
+if kubectl get validatingadmissionpolicy closed-namespace-istio-psa-guard &>/dev/null; then
+    echo "    Kompensationskontrolle aktiv: ValidatingAdmissionPolicy blockt"
+    echo "    hostNetwork/hostPID/hostIPC/hostPath/privileged; NET_ADMIN/NET_RAW nur für"
+    echo "    den Istio-init-Container."
+else
+    echo "    WARNUNG: Keine Kompensationskontrolle aktiv (ValidatingAdmissionPolicy nicht"
+    echo "    unterstützt) — hostNetwork/hostPath/privileged-Pods sind hier NICHT blockiert."
+fi
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
     echo "  - Egress außerhalb des Mesh ist nur für '$EXTERNAL_DOMAIN' freigegeben (ServiceEntry"
     echo "    + IP-basierte NetworkPolicy — beide Schichten sind auf NetworkPolicy-"
