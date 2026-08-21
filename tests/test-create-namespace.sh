@@ -39,7 +39,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Ziel-Cluster: $(kubectl config current-context)"
+CURRENT_CONTEXT=$(kubectl config current-context)
+echo "Ziel-Cluster: $CURRENT_CONTEXT"
 echo "Node(s):"
 kubectl get nodes
 
@@ -97,6 +98,33 @@ if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1";
         assert_kubeconfig_denied "SA darf KEINE Roles anlegen (keine RBAC-Selbstbedienung)" "$KCFG" auth can-i create roles -n "$NS1"
     else
         fail "kubeconfig-Datei namespaces/${NS1}.kubeconfig wurde geschrieben"
+    fi
+
+    # -----------------------------------------------------------------------
+    # Test 1b: Echte Pod-Konnektivität — Egress zum Kubernetes-API-Server
+    # -----------------------------------------------------------------------
+    # Für default-deny-all + die gemeinsamen Egress-Ausnahmen (Intra-Namespace,
+    # DNS nach kube-system, Registry) gibt es KEINE Regel, die Egress zum
+    # API-Server erlaubt — weder hier noch in create-namespace-istio.sh/
+    # -traefik.sh. Workloads, die selbst kubectl/client-go gegen die
+    # Kubernetes-API sprechen (z.B. Operatoren, CI-Runner), werden von der
+    # default-deny-all also stillschweigend geblockt, sofern die CNI
+    # NetworkPolicy durchsetzt (k3s: ja, kind: nein — siehe oben). Gegen einen
+    # echten k3s-Cluster verifiziert: in einem Namespace OHNE die
+    # default-deny-Policy antwortet der API-Server mit HTTP 401 (erreichbar,
+    # nur unauthentifiziert); im geschlossenen Namespace bricht die
+    # TCP-Verbindung sofort mit "Could not connect to server" ab.
+    if [[ "$CURRENT_CONTEXT" == kind-* ]]; then
+        echo "Hinweis: Cluster ist kind — NetworkPolicy wird nicht durchgesetzt, der"
+        echo "         folgende Konnektivitätstest ist hier NICHT aussagekräftig."
+    fi
+    section "Test 1b: Egress zum Kubernetes-API-Server (kein Pfad vorgesehen)"
+    if deploy_test_pod "$NS1"; then
+        pass "Test-Pod in $NS1 ist Ready"
+        assert_curl_blocked "curl https://kubernetes.default.svc aus Pod muss blockiert werden (kein Egress-Pfad zum API-Server vorgesehen)" \
+            "$NS1" "https://kubernetes.default.svc/healthz" -k
+    else
+        fail "Test-Pod in $NS1 wurde nicht Ready [kubectl describe pod/curltest -n $NS1 für Details]"
     fi
 fi
 
