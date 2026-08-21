@@ -76,6 +76,23 @@ Beide Subtests können auch eigenständig ausgeführt werden. Gemeinsame
 Hilfsfunktionen (Assertions, Testpod-Deployment) liegen in
 `tests/test-lib.sh` und werden von den drei Testskripten eingebunden.
 
+## Einschränkungen
+
+Kein Egress-Pfad zum Kubernetes-API-Server vorgesehen: Die gemeinsamen
+NetworkPolicies (`default-deny-all` + Ausnahmen für Intra-Namespace, DNS nach
+`kube-system`, Registry) erlauben keinen Zugriff auf die `kubernetes`-Service-IP
+(Namespace `default`). Workloads, die selbst per `kubectl`/Client-Go gegen die
+Kubernetes-API sprechen müssen (z. B. Operatoren, CI-Runner), werden davon vom
+`default-deny-all` stillschweigend geblockt — auf Clustern, die NetworkPolicy
+durchsetzen (k3s; auf kind nicht, siehe oben). Gegen einen echten k3s-Cluster
+verifiziert: In einem Namespace ohne `default-deny-all` antwortet der
+API-Server auf `curl` mit HTTP 401 (erreichbar, nur unauthentifiziert); im
+geschlossenen Namespace bricht dieselbe Verbindung sofort mit "Could not
+connect to server" ab. Wird der Zugriff gebraucht, muss eine zusätzliche
+NetworkPolicy den Egress zur `kubernetes.default.svc`-ClusterIP (Port 443)
+explizit erlauben. Ein Test dafür liegt in
+[tests/test-create-namespace.sh](tests/test-create-namespace.sh) (Test 1b).
+
 ## Lizenz
 
 Apache License 2.0, siehe [LICENSE](LICENSE).
