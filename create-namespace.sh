@@ -10,7 +10,9 @@ set -euo pipefail
 #       außer optional auf eine explizit erlaubte externe Domain)
 #   e) Pod Security Admission "restricted" (non-root, keine Capabilities,
 #      kein Privilege-Escalation, seccomp)
-#   f) Eigener ServiceAccount (RoleBinding "admin", nur im eigenen Namespace)
+#   f) Eigener ServiceAccount (RoleBinding auf die eingeschränkte ClusterRole
+#      "closed-namespace-admin", nur im eigenen Namespace — kein Schreibzugriff auf
+#      NetworkPolicy/ResourceQuota/LimitRange/Roles/RoleBindings, siehe unten)
 #      + default-ServiceAccount ohne Token-Automount
 #   g) kubectl-Config für den ServiceAccount unter namespaces/<namespace>.kubeconfig
 #      (enthält ein Secret-Token, wird über .gitignore von git ausgeschlossen)
@@ -188,8 +190,10 @@ spec:
   hard:
     requests.cpu: "2"
     requests.memory: 2Gi
+    requests.ephemeral-storage: 4Gi
     limits.cpu: "4"
     limits.memory: 4Gi
+    limits.ephemeral-storage: 8Gi
     pods: "20"
 ---
 apiVersion: v1
@@ -203,18 +207,22 @@ spec:
     defaultRequest:
       cpu: 50m
       memory: 64Mi
+      ephemeral-storage: 128Mi
     default:
       cpu: 200m
       memory: 128Mi
+      ephemeral-storage: 512Mi
     # Istios injizierter Envoy-Sidecar setzt standardmäßig limits.cpu=2/limits.memory=1Gi
     # (global.proxy.resources) — max muss das abdecken, sonst wird JEDER Pod in einem
     # istio-injizierten Namespace vom LimitRange-Admission-Webhook abgelehnt.
     max:
       cpu: "2"
       memory: 1Gi
+      ephemeral-storage: 2Gi
     min:
       cpu: 10m
       memory: 16Mi
+      ephemeral-storage: 32Mi
 EOF
 
 # ---------------------------------------------------------------------------
@@ -309,7 +317,61 @@ echo "Deaktiviere Token-Automount für die default-ServiceAccount..."
 kubectl patch serviceaccount default -n "$NAMESPACE" \
     -p '{"automountServiceAccountToken": false}'
 
-echo "Erstelle ServiceAccount '$SA_NAME' mit admin-Rechten (nur im Namespace '$NAMESPACE')..."
+echo "Erstelle ClusterRole 'closed-namespace-admin' (eingeschränkt statt der eingebauten 'admin'-Rolle)..."
+# Die eingebaute ClusterRole "admin" erlaubt u.a. Schreibzugriff auf NetworkPolicies
+# und auf Roles/RoleBindings im eigenen Namespace (inkl. "escalate"/"bind") — eine
+# damit ausgestattete ServiceAccount könnte also ihre eigene Isolation aufheben
+# oder sich über neue RoleBindings zusätzliche Rechte verschaffen. Diese Rolle hier
+# deckt die üblichen Workload-Ressourcen vollständig ab, lässt isolationsrelevante
+# Ressourcen (NetworkPolicy, ResourceQuota/LimitRange, Istio mTLS/AuthorizationPolicy/
+# Sidecar/ServiceEntry) aber nur lesend zu und lässt Roles/RoleBindings/ClusterRoles
+# komplett weg (keine RBAC-Selbstbedienung im Namespace).
+cat <<EOF | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: closed-namespace-admin
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "pods/exec", "pods/portforward", "services", "endpoints", "configmaps", "secrets", "persistentvolumeclaims", "serviceaccounts", "events"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["networking.istio.io"]
+  resources: ["virtualservices", "gateways", "destinationrules"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# Nur lesend: NetworkPolicy/ResourceQuota/LimitRange sowie die Istio-Ressourcen,
+# die die Isolation durchsetzen (PeerAuthentication/AuthorizationPolicy/Sidecar/
+# ServiceEntry) — verhindert, dass der Namespace-eigene ServiceAccount seine
+# eigene Isolation lockert oder aufhebt.
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["resourcequotas", "limitranges"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["security.istio.io"]
+  resources: ["peerauthentications", "authorizationpolicies"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["networking.istio.io"]
+  resources: ["sidecars", "serviceentries"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+echo "Erstelle ServiceAccount '$SA_NAME' mit eingeschränkten Admin-Rechten (nur im Namespace '$NAMESPACE')..."
 cat <<EOF | kubectl apply -f -
 apiVersion: v1
 kind: ServiceAccount
@@ -329,7 +391,7 @@ subjects:
   namespace: $NAMESPACE
 roleRef:
   kind: ClusterRole
-  name: admin
+  name: closed-namespace-admin
   apiGroup: rbac.authorization.k8s.io
 EOF
 
@@ -400,9 +462,12 @@ else
     echo "    AuthorizationPolicy/Sidecar REGISTRY_ONLY — siehe Ausgabe oben."
 fi
 echo "  - default-ServiceAccount im Namespace hat keinen Token-Automount mehr."
-echo "    Stattdessen: ServiceAccount '$SA_NAME' mit admin-Rechten, aber nur"
-echo "    innerhalb von '$NAMESPACE' (RoleBinding, kein ClusterRoleBinding) —"
-echo "    kein Zugriff auf 'default' oder andere Namespaces."
+echo "    Stattdessen: ServiceAccount '$SA_NAME' mit ClusterRole 'closed-namespace-admin',"
+echo "    gebunden nur innerhalb von '$NAMESPACE' (RoleBinding, kein ClusterRoleBinding) —"
+echo "    kein Zugriff auf 'default' oder andere Namespaces. Die Rolle ist enger als die"
+echo "    eingebaute 'admin'-ClusterRole: kein Schreibzugriff auf NetworkPolicy/"
+echo "    ResourceQuota/LimitRange/Roles/RoleBindings, damit die eigene Isolation nicht"
+echo "    durch den Namespace-Owner selbst aufgehoben werden kann."
 echo "  - kubectl-Config geschrieben nach: namespaces/${NAMESPACE}.kubeconfig"
 echo "    Token ist 1 Jahr gültig (kubectl create token --duration=8760h), danach"
 echo "    Skript erneut ausführen, um die Datei zu erneuern (Zugriff wird jedes"
