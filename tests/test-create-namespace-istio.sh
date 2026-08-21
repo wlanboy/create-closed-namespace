@@ -33,6 +33,7 @@ cleanup() {
     echo "[istio-subtest] Räume Test-Namespaces auf..."
     for ns in "${TEST_NAMESPACES[@]}"; do
         kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
+        kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${ns}" --ignore-not-found >/dev/null 2>&1
         rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
     done
 }
@@ -69,6 +70,34 @@ if run_create "create-namespace.sh --istio --yes $NS1" --istio --yes "$NS1"; the
     assert_eq "Sidecar outboundTrafficPolicy=REGISTRY_ONLY" "REGISTRY_ONLY" \
         "$(kubectl get sidecar default -n "$NS1" -o jsonpath='{.spec.outboundTrafficPolicy.mode}')"
     assert_not_get "ServiceEntry existiert NICHT (keine externe Domain)" serviceentry allow-external-domain -n "$NS1"
+
+    # PSA-Kompensationskontrolle (siehe create-namespace-istio.sh): PSA ist in diesem
+    # Namespace auf "privileged" herabgestuft, die ValidatingAdmissionPolicy soll
+    # trotzdem hostNetwork-Pods blocken. Übersprungen, falls der Cluster
+    # ValidatingAdmissionPolicy nicht unterstützt (K8s < 1.30).
+    if kubectl get validatingadmissionpolicy closed-namespace-istio-psa-guard &>/dev/null; then
+        section "Test 1b: PSA-Kompensationskontrolle (ValidatingAdmissionPolicy)"
+        if kubectl apply -n "$NS1" -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hostnet-probe
+spec:
+  hostNetwork: true
+  containers:
+  - name: probe
+    image: curlimages/curl:latest
+    command: ["sleep", "60"]
+EOF
+        then
+            fail "hostNetwork-Pod wird von ValidatingAdmissionPolicy abgelehnt [wurde unerwartet angenommen]"
+            kubectl delete pod hostnet-probe -n "$NS1" --ignore-not-found >/dev/null 2>&1
+        else
+            pass "hostNetwork-Pod wird von ValidatingAdmissionPolicy abgelehnt"
+        fi
+    else
+        echo "Übersprungen: ValidatingAdmissionPolicy wird von diesem Cluster nicht unterstützt."
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -89,6 +118,19 @@ if run_create "create-namespace.sh --istio --expose-ingress --yes $NS2 github.co
         "$(kubectl get serviceentry allow-external-domain -n "$NS2" -o jsonpath='{.spec.hosts[0]}')"
     assert_get "NetworkPolicy allow-external-domain-egress existiert (nötig auf k3s, siehe create-namespace-istio.sh)" \
         networkpolicy allow-external-domain-egress -n "$NS2"
+    CIDR_COUNT=$(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
+        -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}' | wc -w)
+    if [[ "$CIDR_COUNT" -ge 1 ]]; then
+        pass "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR"
+    else
+        fail "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR [0 gefunden]"
+    fi
+    ZERO_CIDR_FOUND="false"
+    for c in $(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
+        -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}'); do
+        [[ "$c" == "0.0.0.0/0" ]] && ZERO_CIDR_FOUND="true"
+    done
+    assert_eq "Egress-Policy ist NICHT mehr pauschal 0.0.0.0/0 (IP-Pinning statt Blanket-Allow)" "false" "$ZERO_CIDR_FOUND"
 
     section "Test 2b: Echte Pod-Konnektivität aus $NS2"
     if deploy_test_pod "$NS2"; then
