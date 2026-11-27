@@ -148,8 +148,8 @@ metadata:
 
 Die ValidatingAdmissionPolicy erkennt Istios Init-Container am Namen und an der
 Annotation `sidecar.istio.io/status`. Wer einen Pod selbst schreibt, kann beides
-setzen und so `NET_ADMIN`/`NET_RAW` bekommen. Ganz schließen lässt sich das nur
-mit istio-cni, dann braucht kein Container mehr diese Capabilities.
+setzen und so `NET_ADMIN`/`NET_RAW` bekommen. Diese Lücke schließt nur istio-cni,
+weil dann kein Container mehr diese Capabilities braucht.
 
 ## Lizenz
 
