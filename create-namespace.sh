@@ -25,14 +25,16 @@ set -euo pipefail
 #
 # Funktioniert gegen kind- UND k3s-Cluster (reine kubectl-Aufrufe), die tatsächliche
 # Durchsetzung von d) unterscheidet sich aber je nach CNI — siehe Ausgabe am Skriptende:
-#   - kind (kindnet):  NetworkPolicy wird NICHT durchgesetzt.
+#   - kind ab v0.24 (kindnetd >= v20240813): NetworkPolicy wird durchgesetzt.
+#   - kind vor v0.24 (älteres kindnet): NetworkPolicy wird NICHT durchgesetzt.
 #   - k3s (Flannel + kube-router-Controller): NetworkPolicy wird durchgesetzt.
 #
 # Istio/Traefik wird automatisch anhand des laufenden Clusters erkannt (istiod in
 # istio-system bzw. traefik-Deployment im traefik-Namespace); mit --istio/--traefik
 # lässt sich das übersteuern. Ist der aktuelle kubectl-Context ein kind-Cluster
-# (Context-Präfix "kind-"), erscheint eine Warnung mit Bestätigungsabfrage, da kind
-# NetworkPolicy nicht durchsetzt (siehe oben) — Default-Annahme ist sonst k3s.
+# (Context-Präfix "kind-"), prüft das Skript die kindnetd-Version; nur bei einem
+# alten kindnet ohne NetworkPolicy-Unterstützung erscheint eine Warnung mit
+# Bestätigungsabfrage. Default-Annahme ist sonst k3s.
 #
 # Nutzung:
 #   ./create-namespace.sh [--istio|--traefik] [--expose-ingress] [--yes] <namespace> [external-domain]
@@ -45,7 +47,7 @@ set -euo pipefail
 #                      (istio-ingress bzw. traefik) — nötig, wenn im Namespace ein
 #                      Dienst öffentlich gehostet wird. Ohne dieses Flag bleibt der
 #                      Namespace vollständig isoliert.
-# --yes               Überspringt die kind-Bestätigungsabfrage (für Automatisierung).
+# --yes               Überspringt die Bestätigungsabfrage bei altem kind (für Automatisierung).
 #
 # Beispiel:
 #   ./create-namespace.sh payments
@@ -101,17 +103,34 @@ if ! command -v kubectl &>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
-# Cluster-Erkennung: kind erfordert Bestätigung (NetworkPolicy wird nicht
-# durchgesetzt), Default-Annahme ist sonst k3s.
+# Cluster-Erkennung: kind mit altem kindnet (vor kind v0.24) setzt NetworkPolicy
+# nicht durch und erfordert Bestätigung. Erkannt am Datums-Tag des kindnetd-Images
+# (vYYYYMMDD-<hash>); NetworkPolicy-Unterstützung kam mit v20240813. Default-Annahme
+# ist sonst k3s.
 # ---------------------------------------------------------------------------
 CURRENT_CONTEXT=$(kubectl config current-context)
+KINDNET_ENFORCES="unknown"
 if [[ "$CURRENT_CONTEXT" == kind-* ]]; then
+    KINDNET_IMAGE=$(kubectl get daemonset kindnet -n kube-system \
+        -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+    if [[ "$KINDNET_IMAGE" =~ :v([0-9]{8})- ]]; then
+        if [[ "${BASH_REMATCH[1]}" -ge 20240813 ]]; then
+            KINDNET_ENFORCES="true"
+        else
+            KINDNET_ENFORCES="false"
+        fi
+    fi
+fi
+if [[ "$CURRENT_CONTEXT" == kind-* && "$KINDNET_ENFORCES" == "true" ]]; then
+    echo "Cluster-Erkennung: kind-Cluster '$CURRENT_CONTEXT' mit $KINDNET_IMAGE"
+    echo "  (kind >= v0.24, NetworkPolicy wird von kindnet durchgesetzt)."
+elif [[ "$CURRENT_CONTEXT" == kind-* ]]; then
     echo "WARNUNG: Aktueller kubectl-Context '$CURRENT_CONTEXT' sieht nach einem"
-    echo "kind-Cluster aus. kind setzt NetworkPolicy standardmäßig NICHT durch"
-    echo "(kindnet, siehe kind-local.yaml: disableDefaultCNI: false) — im"
-    echo "--traefik-Modus ist der Namespace damit faktisch NICHT isoliert, im"
-    echo "--istio-Modus greift die Isolation nur über den Sidecar (Defense-in-Depth"
-    echo "über NetworkPolicy fehlt)."
+    echo "kind-Cluster aus, kindnet setzt NetworkPolicy aber vermutlich NICHT durch"
+    echo "(kindnetd-Image: '${KINDNET_IMAGE:-nicht gefunden}', Unterstützung erst ab"
+    echo "kind v0.24 / kindnetd v20240813). Im --traefik-Modus ist der Namespace damit"
+    echo "faktisch NICHT isoliert, im --istio-Modus greift die Isolation nur über den"
+    echo "Sidecar (Defense-in-Depth über NetworkPolicy fehlt)."
     if [[ "$ASSUME_YES" != "true" ]]; then
         read -r -p "Trotzdem fortfahren? [y/N] " CONFIRM
         case "$CONFIRM" in
@@ -423,19 +442,20 @@ echo "Namespace '$NAMESPACE' erstellt und isoliert (Modus: $MODE)."
 echo ""
 echo "WICHTIG — Unterschiede kind vs. k3s (CNI-abhängig):"
 echo "  NetworkPolicy-Durchsetzung:"
-echo "    - kind (kind-local.yaml: disableDefaultCNI: false → kindnet): setzt"
-echo "      NetworkPolicy NICHT durch."
-echo "    - k3s (cluster/install-k3s.sh, kein --disable-network-policy gesetzt):"
-echo "      Flannel + der eingebaute kube-router-NetworkPolicy-Controller sind aktiv"
-echo "      → NetworkPolicy wird hier tatsächlich durchgesetzt."
+echo "    - kind ab v0.24 (kindnetd >= v20240813): setzt NetworkPolicy durch."
+echo "    - kind vor v0.24 (älteres kindnet): setzt NetworkPolicy NICHT durch."
+echo "    - k3s (kein --disable-network-policy gesetzt): Flannel + der eingebaute"
+echo "      kube-router-NetworkPolicy-Controller sind aktiv → wird durchgesetzt."
 if [[ "$MODE" == "istio" ]]; then
-    echo "    Im --istio-Modus ist das nur Defense-in-Depth: die tatsächliche Isolation"
-    echo "    läuft zusätzlich über den Istio-Sidecar (mTLS STRICT, AuthorizationPolicy,"
-    echo "    Sidecar REGISTRY_ONLY) — Details siehe Ausgabe von create-namespace-istio.sh."
+    echo "    Im --istio-Modus ist das Defense-in-Depth: die Isolation läuft zusätzlich"
+    echo "    über den Istio-Sidecar (mTLS STRICT, AuthorizationPolicy, Sidecar"
+    echo "    REGISTRY_ONLY) — Details siehe Ausgabe von create-namespace-istio.sh."
 else
-    echo "    Im --traefik-Modus gibt es diese Zusatzschicht NICHT — auf kind ist der"
-    echo "    Namespace damit faktisch NICHT isoliert (siehe Ausgabe von"
-    echo "    create-namespace-traefik.sh)."
+    echo "    Im --traefik-Modus gibt es diese Zusatzschicht NICHT — ohne durchsetzende"
+    echo "    CNI (z.B. kind vor v0.24) ist der Namespace faktisch NICHT isoliert."
+fi
+if [[ "$KINDNET_ENFORCES" == "false" ]]; then
+    echo "    ACHTUNG: Dieser kind-Cluster nutzt ein altes kindnet ohne NetworkPolicy."
 fi
 echo "  Lokale Registry (Namespace '$REGISTRY_NAMESPACE', Port 5000):"
 echo "    - kind: ExternalName-Service auf einen Docker-Container außerhalb des"
@@ -459,7 +479,8 @@ else
     echo "    (= keine PSA-Durchsetzung) HERABGESTUFT: Istios istio-init-Initcontainer"
     echo "    braucht NET_ADMIN/NET_RAW, was weder 'restricted' noch 'baseline' erlauben"
     echo "    (verifiziert). Die Isolation läuft hier stattdessen über mTLS/"
-    echo "    AuthorizationPolicy/Sidecar REGISTRY_ONLY — siehe Ausgabe oben."
+    echo "    AuthorizationPolicy/Sidecar REGISTRY_ONLY, ergänzt um eine"
+    echo "    ValidatingAdmissionPolicy gegen host*/privileged/zusätzliche Capabilities."
 fi
 echo "  - default-ServiceAccount im Namespace hat keinen Token-Automount mehr."
 echo "    Stattdessen: ServiceAccount '$SA_NAME' mit ClusterRole 'closed-namespace-admin',"

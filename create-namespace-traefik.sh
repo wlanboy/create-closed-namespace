@@ -12,8 +12,8 @@ set -euo pipefail
 #   - keine Sidecar-Ressource / kein REGISTRY_ONLY-Egress-Lockdown
 #   - kein ServiceEntry für FQDN-basierten Egress
 # Die gesamte Durchsetzung läuft daher ausschließlich über NetworkPolicy (L3/L4) —
-# und die wird nur enforced, wenn die CNI das unterstützt (kind: nein, k3s: ja,
-# siehe Ausgabe von create-namespace.sh).
+# und die wird nur enforced, wenn die CNI das unterstützt (k3s und kind ab v0.24:
+# ja, kind vor v0.24: nein — siehe Ausgabe von create-namespace.sh).
 #
 # Setzt:
 #   - NetworkPolicy Ingress vom Traefik-Namespace (nur mit expose-ingress)
@@ -46,6 +46,9 @@ kubectl label namespace "$NAMESPACE" istio-injection- >/dev/null 2>&1 || true
 # an einem Namespace hängen, der inzwischen "restricted" durchsetzt und sie nicht braucht.
 kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${NAMESPACE}" \
     --ignore-not-found >/dev/null 2>&1 || true
+# Die Egress-Freigabe zur Istio-Kontrollebene wird ohne Mesh nicht gebraucht.
+kubectl delete networkpolicy allow-istio-controlplane-egress allow-ingressgateway \
+    -n "$NAMESPACE" --ignore-not-found >/dev/null
 
 if [[ "$EXPOSE_INGRESS" == "true" ]]; then
     echo "Erlaube eingehenden Traffic von Traefik (Namespace '$TRAEFIK_NAMESPACE')..."
@@ -65,6 +68,9 @@ spec:
         matchLabels:
           kubernetes.io/metadata.name: $TRAEFIK_NAMESPACE
 EOF
+else
+    # Erneuter Lauf ohne --expose-ingress: Freigabe aus einem früheren Lauf entfernen.
+    kubectl delete networkpolicy allow-ingress-traefik -n "$NAMESPACE" --ignore-not-found >/dev/null
 fi
 
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
@@ -110,14 +116,17 @@ $IPBLOCK_YAML
     - protocol: TCP
       port: 443
 EOF
+else
+    # Erneuter Lauf ohne external-domain: Freigabe aus einem früheren Lauf entfernen.
+    kubectl delete networkpolicy allow-external-domain-egress -n "$NAMESPACE" --ignore-not-found >/dev/null
 fi
 
 echo ""
 echo "Traefik-Teil für Namespace '$NAMESPACE' abgeschlossen:"
 echo "  - Kein Mesh, kein mTLS, keine L7-Policies — die Isolation hängt vollständig"
-echo "    davon ab, dass die NetworkPolicy von der CNI durchgesetzt wird (auf kind"
-echo "    NICHT der Fall — dort ist der Namespace ohne Istio faktisch NICHT isoliert;"
-echo "    auf k3s wird sie durchgesetzt)."
+echo "    davon ab, dass die NetworkPolicy von der CNI durchgesetzt wird (k3s und"
+echo "    kind ab v0.24: ja; kind vor v0.24: nein — dort ist der Namespace faktisch"
+echo "    NICHT isoliert)."
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
     echo "  - Egress auf '$EXTERNAL_DOMAIN' ist nur für die zum Erstellungszeitpunkt"
     echo "    aufgelösten IPs freigegeben (${RESOLVED_IPS[*]})."

@@ -9,8 +9,9 @@ set -euo pipefail
 #   - istio-injection=enabled Label am Namespace
 #   - Pod Security Admission auf "privileged" herabgestuft (siehe Warnung unten!)
 #   - ValidatingAdmissionPolicy als Kompensationskontrolle für die PSA-Herabstufung
-#     (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged; NET_ADMIN/NET_RAW nur
-#     für den Istio-init-Container) — sofern vom Cluster unterstützt (K8s >= 1.30)
+#     (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged, erlaubt nur Baseline-
+#     Capabilities; NET_ADMIN/NET_RAW nur für Istios injizierten Init-Container) —
+#     sofern vom Cluster unterstützt (K8s >= 1.30)
 #   - NetworkPolicy Egress zur Istio-Kontrollebene (istiod, 15012/15014)
 #   - NetworkPolicy Ingress vom istio-ingressgateway (nur mit expose-ingress)
 #   - PeerAuthentication (STRICT mTLS)
@@ -69,8 +70,8 @@ kubectl label namespace "$NAMESPACE" \
 # wird das nicht unterstützt, bleibt PSA ohne Kompensationskontrolle (Warnung unten).
 echo "Prüfe Unterstützung für ValidatingAdmissionPolicy (Kompensationskontrolle für PSA=privileged)..."
 if kubectl api-resources --api-group=admissionregistration.k8s.io 2>/dev/null | grep -q '^validatingadmissionpolicies[[:space:]]'; then
-    echo "Erstelle ValidatingAdmissionPolicy (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged;"
-    echo "NET_ADMIN/NET_RAW nur für den Istio-init-Container)..."
+    echo "Erstelle ValidatingAdmissionPolicy (blockt hostNetwork/hostPID/hostIPC/hostPath/privileged,"
+    echo "nur Baseline-Capabilities; NET_ADMIN/NET_RAW nur für Istios Init-Container)..."
     cat <<EOF | kubectl apply -f -
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -83,7 +84,22 @@ spec:
     - apiGroups: [""]
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
-      resources: ["pods"]
+      # pods/ephemeralcontainers: "kubectl debug" hängt Container über diese
+      # Subressource an, ohne dass die Regel für "pods" allein greift.
+      resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+  # Alle Container-Arten in einer Liste, damit privileged/Capabilities nicht über
+  # initContainers oder ephemeralContainers an der Prüfung vorbeigehen.
+  - name: allContainers
+    expression: >-
+      object.spec.containers +
+      (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+      (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  # Capabilities, die PSA "baseline" zusätzlich erlaubt — mehr soll auch hier nicht gehen.
+  - name: baselineCaps
+    expression: >-
+      ["AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
+       "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"]
   validations:
   - expression: "!has(object.spec.hostNetwork) || object.spec.hostNetwork == false"
     message: "hostNetwork ist verboten (PSA ist im Istio-Modus auf 'privileged' herabgestuft, siehe create-namespace-istio.sh)."
@@ -93,16 +109,29 @@ spec:
     message: "hostIPC ist verboten (siehe create-namespace-istio.sh)."
   - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
     message: "hostPath-Volumes sind verboten (siehe create-namespace-istio.sh)."
-  - expression: "object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)"
-    message: "Privilegierte Container sind verboten (siehe create-namespace-istio.sh)."
+  - expression: "variables.allContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)"
+    message: "Privilegierte Container (auch init/ephemeral) sind verboten (siehe create-namespace-istio.sh)."
+  # Capabilities: nur das Baseline-Set, NET_ADMIN/NET_RAW zusätzlich ausschließlich für
+  # die Init-Container, die Istio selbst injiziert. Der Name allein ist kein Beweis
+  # (jeder Pod kann einen Init-Container "istio-init" nennen) — deshalb muss der Pod
+  # zusätzlich das Injection-Status-Annotation von Istio tragen. Auch das kann ein
+  # Angreifer setzen, wenn er den Pod selbst schreibt; eine harte Lösung gibt es
+  # nur mit istio-cni (dann braucht kein Container mehr NET_ADMIN).
   - expression: >-
-      !has(object.spec.initContainers) || object.spec.initContainers.all(c,
-        c.name == "istio-init" || c.name == "istio-validation" ||
+      variables.allContainers.all(c,
         !has(c.securityContext) || !has(c.securityContext.capabilities) ||
         !has(c.securityContext.capabilities.add) ||
-        c.securityContext.capabilities.add.all(cap, cap != "NET_ADMIN" && cap != "NET_RAW")
+        c.securityContext.capabilities.add.all(cap,
+          cap in variables.baselineCaps ||
+          ((cap == "NET_ADMIN" || cap == "NET_RAW") &&
+           (c.name == "istio-init" || c.name == "istio-validation") &&
+           has(object.spec.initContainers) &&
+           object.spec.initContainers.exists(i, i.name == c.name) &&
+           has(object.metadata.annotations) &&
+           "sidecar.istio.io/status" in object.metadata.annotations)
+        )
       )
-    message: "NET_ADMIN/NET_RAW duerfen nur vom Istio-Init-Container ('istio-init'/'istio-validation') angefordert werden."
+    message: "Nur Baseline-Capabilities erlaubt; NET_ADMIN/NET_RAW nur für Istios injizierten Init-Container ('istio-init'/'istio-validation')."
 EOF
 
     cat <<EOF | kubectl apply -f -
@@ -166,7 +195,12 @@ spec:
         matchLabels:
           kubernetes.io/metadata.name: $INGRESS_NAMESPACE
 EOF
+else
+    # Erneuter Lauf ohne --expose-ingress: Freigabe aus einem früheren Lauf entfernen.
+    kubectl delete networkpolicy allow-ingressgateway -n "$NAMESPACE" --ignore-not-found >/dev/null
 fi
+# Rest aus einem früheren Lauf im Traefik-Modus entfernen.
+kubectl delete networkpolicy allow-ingress-traefik -n "$NAMESPACE" --ignore-not-found >/dev/null
 
 echo "Erstelle PeerAuthentication (STRICT mTLS)..."
 cat <<EOF | kubectl apply -f -
@@ -217,7 +251,7 @@ fi
 
 echo "Erstelle Sidecar-Ressource (Egress nur auf Mesh-Registry, REGISTRY_ONLY)..."
 cat <<EOF | kubectl apply -f -
-apiVersion: networking.istio.io/v1alpha3
+apiVersion: networking.istio.io/v1
 kind: Sidecar
 metadata:
   name: default
@@ -230,7 +264,7 @@ EOF
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
     echo "Erlaube Egress auf externe Domain '$EXTERNAL_DOMAIN' (Port 443/TLS, via ServiceEntry)..."
     cat <<EOF | kubectl apply -f -
-apiVersion: networking.istio.io/v1alpha3
+apiVersion: networking.istio.io/v1
 kind: ServiceEntry
 metadata:
   name: allow-external-domain
@@ -250,7 +284,7 @@ EOF
     # REGISTRY_ONLY). Der Envoy-Sidecar baut die TCP-Passthrough-Verbindung zur
     # echten IP von $EXTERNAL_DOMAIN aber selbst auf — dieser Egress läuft über
     # dieselbe Pod-IP und wird auf einer NetworkPolicy-durchsetzenden CNI (k3s,
-    # NICHT kind) vom default-deny-all sonst geblockt (verifiziert: ohne diese
+    # kind ab v0.24) vom default-deny-all sonst geblockt (verifiziert: ohne diese
     # Regel schlägt curl mit "Broken pipe" fehl, weil Envoys Upstream-Verbindung
     # blockiert wird, obwohl ServiceEntry + REGISTRY_ONLY den Zugriff erlauben).
     #
@@ -305,29 +339,40 @@ $IPBLOCK_YAML
     - protocol: TCP
       port: 443
 EOF
+else
+    # Erneuter Lauf ohne external-domain: Freigaben aus einem früheren Lauf entfernen.
+    kubectl delete serviceentry allow-external-domain -n "$NAMESPACE" --ignore-not-found >/dev/null
+    kubectl delete networkpolicy allow-external-domain-egress -n "$NAMESPACE" --ignore-not-found >/dev/null
 fi
 
 echo ""
 echo "Istio-Teil für Namespace '$NAMESPACE' abgeschlossen:"
 echo "  - mTLS STRICT + AuthorizationPolicy + Sidecar REGISTRY_ONLY setzen die Isolation"
-echo "    durch, unabhängig davon, ob die CNI NetworkPolicy selbst enforced (kind: nein,"
-echo "    k3s: ja — siehe Ausgabe von create-namespace.sh)."
+echo "    durch, unabhängig davon, ob die CNI NetworkPolicy selbst enforced (k3s und"
+echo "    kind ab v0.24: ja — siehe Ausgabe von create-namespace.sh)."
 echo "  - WICHTIG: Pod Security Admission ist hier auf 'privileged' herabgestuft (siehe"
 echo "    Kopf-Kommentar dieses Skripts), weil istio-init NET_ADMIN/NET_RAW braucht und"
 echo "    weder 'restricted' noch 'baseline' das zulassen. Die Isolation dieses Namespace"
 echo "    hängt also VOLLSTÄNDIG an mTLS/AuthorizationPolicy/Sidecar, nicht an PSA."
 if kubectl get validatingadmissionpolicy closed-namespace-istio-psa-guard &>/dev/null; then
     echo "    Kompensationskontrolle aktiv: ValidatingAdmissionPolicy blockt"
-    echo "    hostNetwork/hostPID/hostIPC/hostPath/privileged; NET_ADMIN/NET_RAW nur für"
-    echo "    den Istio-init-Container."
+    echo "    hostNetwork/hostPID/hostIPC/hostPath/privileged (alle Container-Arten),"
+    echo "    erlaubt nur Baseline-Capabilities; NET_ADMIN/NET_RAW nur für den von Istio"
+    echo "    injizierten Init-Container."
 else
     echo "    WARNUNG: Keine Kompensationskontrolle aktiv (ValidatingAdmissionPolicy nicht"
     echo "    unterstützt) — hostNetwork/hostPath/privileged-Pods sind hier NICHT blockiert."
 fi
+echo "  - ResourceQuota: Der injizierte Sidecar setzt ohne weitere Angaben"
+echo "    limits.cpu=2/limits.memory=1Gi pro Pod. Mit dem Quota von create-namespace.sh"
+echo "    (limits.cpu=4) passt so nur EIN Pod in den Namespace. Workloads sollten die"
+echo "    Sidecar-Limits per Pod-Annotation verkleinern, z.B.:"
+echo "      sidecar.istio.io/proxyCPU: 50m        sidecar.istio.io/proxyCPULimit: 200m"
+echo "      sidecar.istio.io/proxyMemory: 64Mi    sidecar.istio.io/proxyMemoryLimit: 256Mi"
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
     echo "  - Egress außerhalb des Mesh ist nur für '$EXTERNAL_DOMAIN' freigegeben (ServiceEntry"
     echo "    + IP-basierte NetworkPolicy — beide Schichten sind auf NetworkPolicy-"
-    echo "    durchsetzenden Clustern (k3s) nötig, siehe Kopf-Kommentar dieses Skripts)."
+    echo "    durchsetzenden Clustern (k3s, kind ab v0.24) nötig, siehe Skript-Kommentar)."
 else
     echo "  - Kein Egress außerhalb des Mesh möglich (kein external-domain angegeben)."
 fi
