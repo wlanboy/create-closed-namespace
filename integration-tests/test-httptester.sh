@@ -153,6 +153,9 @@ EOF
 wait_ready() {
     local ns="$1" name="$2"
     if kubectl wait --for=condition=Ready "pod/$name" -n "$ns" --timeout=180s &>/dev/null; then
+        # Wartezeit, bis die CNI die NetworkPolicy für den neuen Pod durchsetzt
+        # (siehe deploy_test_pod in tests/test-lib.sh).
+        sleep 10
         pass "httptester $ns/$name ist Ready"
         return 0
     fi

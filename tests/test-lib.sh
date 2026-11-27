@@ -111,7 +111,12 @@ spec:
         - ALL
   restartPolicy: Never
 EOF
-    kubectl wait --for=condition=Ready pod/curltest -n "$ns" --timeout=180s &>/dev/null
+    kubectl wait --for=condition=Ready pod/curltest -n "$ns" --timeout=180s &>/dev/null || return 1
+    # kindnet setzt NetworkPolicy für einen neuen Pod erst einige Sekunden nach
+    # dem Start durch (gemessen: direkt nach Ready war der API-Server noch
+    # erreichbar, ab ca. 6 s blockiert). Ohne Wartezeit schlagen Negativtests
+    # sporadisch fehl.
+    sleep 10
 }
 
 # Erwartet, dass curl aus dem Test-Pod erfolgreich ist (Exit-Code 0). Weitere

@@ -126,6 +126,12 @@ Wer den Zugriff braucht, muss eine zusätzliche NetworkPolicy den Egress zur
 `kubernetes.default.svc`-ClusterIP (Port 443) explizit erlauben. Test dazu:
 [tests/test-create-namespace.sh](tests/test-create-namespace.sh), Test 1b.
 
+kindnet setzt die NetworkPolicies für einen neuen Pod erst nach einigen
+Sekunden durch. Gemessen auf kind v0.33: Direkt nach dem Start war der
+API-Server aus dem Pod noch erreichbar, nach etwa 6 Sekunden blockiert. Für
+Workloads, die schon in den ersten Sekunden nichts erreichen dürfen, reicht das
+nicht. Die Tests warten deshalb nach dem Pod-Start 10 Sekunden.
+
 Im Istio-Modus passt ohne weitere Angaben nur ein Pod in die ResourceQuota. Der
 injizierte Sidecar setzt `limits.cpu=2`/`limits.memory=1Gi` pro Pod, das Quota
 erlaubt `limits.cpu=4`. Workloads sollten die Sidecar-Limits per Annotation
