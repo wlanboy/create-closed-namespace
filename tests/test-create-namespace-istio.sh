@@ -95,6 +95,27 @@ EOF
         else
             pass "hostNetwork-Pod wird von ValidatingAdmissionPolicy abgelehnt"
         fi
+
+        # Weitere Umgehungsversuche per Server-Dry-Run (nichts wird angelegt).
+        # Format je Fall: <Erwartung>|<Beschreibung>|<Pod-spec als YAML-Flow-Mapping>
+        VAP_MAIN='{name: main, image: "curlimages/curl:latest", command: ["sleep", "60"]}'
+        while IFS='|' read -r expect desc spec; do
+            if kubectl apply --dry-run=server -n "$NS1" -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vap-probe
+  annotations: {sidecar.istio.io/inject: "false"}
+spec: $spec
+EOF
+            then result="allow"; else result="deny"; fi
+            assert_eq "$desc" "$expect" "$result"
+        done <<EOF
+deny|privilegierter Init-Container wird abgelehnt|{initContainers: [{name: probe, image: "curlimages/curl:latest", securityContext: {privileged: true}}], containers: [$VAP_MAIN]}
+deny|Container mit Capability SYS_ADMIN wird abgelehnt|{containers: [{name: main, image: "curlimages/curl:latest", securityContext: {capabilities: {add: [SYS_ADMIN]}}}]}
+deny|selbst benannter 'istio-init' mit NET_ADMIN (ohne Istio-Injection) wird abgelehnt|{initContainers: [{name: istio-init, image: "curlimages/curl:latest", securityContext: {capabilities: {add: [NET_ADMIN]}}}], containers: [$VAP_MAIN]}
+allow|Baseline-Capability NET_BIND_SERVICE bleibt erlaubt|{containers: [{name: main, image: "curlimages/curl:latest", securityContext: {capabilities: {add: [NET_BIND_SERVICE]}}}]}
+EOF
     else
         echo "Übersprungen: ValidatingAdmissionPolicy wird von diesem Cluster nicht unterstützt."
     fi
@@ -136,9 +157,9 @@ if run_create "create-namespace.sh --istio --expose-ingress --yes $NS2 github.co
     if deploy_test_pod "$NS2"; then
         pass "Test-Pod in $NS2 ist Ready (inkl. Envoy-Sidecar)"
         assert_curl_ok "curl https://github.com aus Pod (erlaubte Domain, ServiceEntry) muss klappen" \
-            "$NS2" "https://github.com"
+            "$NS2" "https://github.com."
         assert_curl_blocked "curl https://example.org aus Pod (NICHT erlaubte Domain, REGISTRY_ONLY) muss blockiert werden" \
-            "$NS2" "https://example.org"
+            "$NS2" "https://example.org."
     else
         fail "Test-Pod in $NS2 wurde nicht Ready [kubectl describe pod/curltest -n $NS2 für Details]"
     fi

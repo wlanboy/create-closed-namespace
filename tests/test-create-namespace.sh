@@ -109,15 +109,12 @@ if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1";
     # -traefik.sh. Workloads, die selbst kubectl/client-go gegen die
     # Kubernetes-API sprechen (z.B. Operatoren, CI-Runner), werden von der
     # default-deny-all also stillschweigend geblockt, sofern die CNI
-    # NetworkPolicy durchsetzt (k3s: ja, kind: nein — siehe oben). Gegen einen
+    # NetworkPolicy durchsetzt (k3s und kind ab v0.24: ja). Gegen einen
     # echten k3s-Cluster verifiziert: in einem Namespace OHNE die
     # default-deny-Policy antwortet der API-Server mit HTTP 401 (erreichbar,
     # nur unauthentifiziert); im geschlossenen Namespace bricht die
     # TCP-Verbindung sofort mit "Could not connect to server" ab.
-    if [[ "$CURRENT_CONTEXT" == kind-* ]]; then
-        echo "Hinweis: Cluster ist kind — NetworkPolicy wird nicht durchgesetzt, der"
-        echo "         folgende Konnektivitätstest ist hier NICHT aussagekräftig."
-    fi
+    netpol_enforced_or_warn
     section "Test 1b: Egress zum Kubernetes-API-Server (kein Pfad vorgesehen)"
     if deploy_test_pod "$NS1"; then
         pass "Test-Pod in $NS1 ist Ready"

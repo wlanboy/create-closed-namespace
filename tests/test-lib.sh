@@ -117,6 +117,12 @@ EOF
 # Erwartet, dass curl aus dem Test-Pod erfolgreich ist (Exit-Code 0). Weitere
 # Argumente nach $url werden unverändert an curl durchgereicht (z.B. "-k" für
 # Ziele mit clustereigenem/selbstsigniertem Zertifikat wie den API-Server).
+#
+# Externe Hostnamen in den Tests immer als FQDN mit abschließendem Punkt angeben
+# (z.B. "https://github.com."): kind übernimmt die Search-Domains aus der
+# resolv.conf des Hosts. Beantwortet der DNS-Server dort "<name>.<search-domain>"
+# mit NOERROR statt NXDOMAIN, bricht der musl-Resolver im curl-Image die Suche ab
+# und der eigentliche Name wird nie aufgelöst — unabhängig von den NetworkPolicies.
 assert_curl_ok() {
     local desc="$1" ns="$2" url="$3"; shift 3
     if kubectl exec -n "$ns" curltest -c curl -- \
@@ -139,6 +145,24 @@ assert_curl_blocked() {
     else
         pass "$desc"
     fi
+}
+
+# Gibt einen Hinweis aus, falls der Cluster ein kind mit altem kindnet ohne
+# NetworkPolicy-Unterstützung ist (vor kind v0.24 / kindnetd v20240813) — dann
+# sind die Konnektivitätstests nicht aussagekräftig. Rückgabe 1 in diesem Fall.
+netpol_enforced_or_warn() {
+    local ctx image
+    ctx=$(kubectl config current-context)
+    [[ "$ctx" == kind-* ]] || return 0
+    image=$(kubectl get daemonset kindnet -n kube-system \
+        -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+    if [[ "$image" =~ :v([0-9]{8})- ]] && [[ "${BASH_REMATCH[1]}" -ge 20240813 ]]; then
+        return 0
+    fi
+    echo "Hinweis: kind-Cluster mit altem kindnet ('${image:-nicht gefunden}') —"
+    echo "         NetworkPolicy wird nicht durchgesetzt, Konnektivitätstests sind"
+    echo "         hier NICHT aussagekräftig."
+    return 1
 }
 
 print_summary() {

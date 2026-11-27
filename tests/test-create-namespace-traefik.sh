@@ -17,7 +17,7 @@ set -uo pipefail
 #   - echte Pod-Konnektivität: curl auf die erlaubte Domain (github.com) muss
 #     klappen, curl auf eine NICHT erlaubte Domain (example.org) muss blockiert
 #     werden — NUR aussagekräftig, wenn NetworkPolicy von der CNI durchgesetzt
-#     wird (k3s: ja, kind: nein — siehe create-namespace.sh)
+#     wird (k3s und kind ab v0.24: ja, kind vor v0.24: nein)
 #
 # Nutzung:
 #   ./test-create-namespace-traefik.sh
@@ -42,12 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Traefik-Subtest (Ziel-Cluster: $(kubectl config current-context)) ==="
-CURRENT_CONTEXT=$(kubectl config current-context)
-if [[ "$CURRENT_CONTEXT" == kind-* ]]; then
-    echo "Hinweis: Cluster ist kind — NetworkPolicy wird nicht durchgesetzt, die"
-    echo "         Konnektivitätstests (Test 2b) sind hier NICHT aussagekräftig"
-    echo "         (curl auf example.org würde fälschlich durchgehen)."
-fi
+netpol_enforced_or_warn
 if ! kubectl get deployment traefik -n traefik &>/dev/null; then
     echo "Hinweis: traefik-Deployment (Namespace traefik) nicht gefunden — Traefik ist"
     echo "         nicht installiert. Getestet wird trotzdem die reine"
@@ -96,9 +91,9 @@ if run_create "create-namespace.sh --traefik --expose-ingress --yes $NS2 github.
     if deploy_test_pod "$NS2"; then
         pass "Test-Pod in $NS2 ist Ready"
         assert_curl_ok "curl https://github.com aus Pod (erlaubte Domain, ipBlock) muss klappen" \
-            "$NS2" "https://github.com"
+            "$NS2" "https://github.com."
         assert_curl_blocked "curl https://example.org aus Pod (NICHT erlaubte Domain) muss blockiert werden" \
-            "$NS2" "https://example.org"
+            "$NS2" "https://example.org."
     else
         fail "Test-Pod in $NS2 wurde nicht Ready [kubectl describe pod/curltest -n $NS2 für Details]"
     fi
