@@ -10,60 +10,47 @@ Funktioniert gegen kind- und k3s-Cluster. Die tatsächliche Durchsetzung der
 NetworkPolicies hängt von der CNI ab: k3s (Flannel mit kube-router) und kind ab
 v0.24 (kindnetd ab v20240813) setzen sie durch, ältere kind-Versionen nicht.
 `create-namespace.sh` liest die kindnetd-Version aus und fragt nur bei einem alten
-kindnet nach. Details stehen in der Ausgabe der Skripte.
+kindnet nach. Im Traefik-Modus ist ein Namespace auf so einem Cluster faktisch nicht
+isoliert, im Istio-Modus fehlt die NetworkPolicy-Schicht unter dem Sidecar.
 
-Im Istio-Modus stuft das Skript PSA auf "privileged" herab, weil der
+Im Istio-Modus setzt das Skript PSA auf "privileged", weil der
 `istio-init`-Container `NET_ADMIN`/`NET_RAW` braucht. Als Ausgleich blockt eine
 ValidatingAdmissionPolicy hostNetwork/hostPID/hostIPC/hostPath und privilegierte
 Container aller Art und lässt nur Baseline-Capabilities zu. `NET_ADMIN`/`NET_RAW`
 gibt es nur für den Init-Container, den Istio selbst injiziert.
-
-## Voraussetzungen
-
-- `bash`, `kubectl` und `getent` (für die Auflösung der externen Domain)
-- ein kubectl-Context mit Cluster-Admin-Rechten, weil das Skript eine
-  ClusterRole und im Istio-Modus eine ValidatingAdmissionPolicy anlegt
-- kind oder k3s mit installiertem Istio (`istiod` in `istio-system`) oder
-  Traefik (Deployment `traefik` im Namespace `traefik`)
-- für die ValidatingAdmissionPolicy im Istio-Modus Kubernetes ab 1.30. Auf
-  älteren Clustern läuft das Skript weiter, warnt aber, dass PSA dann ohne
-  Ausgleich auf "privileged" steht.
 
 ## Skripte
 
 | Skript | Zweck |
 |--------|-------|
 | `create-namespace.sh` | Haupteinstieg: Namespace, PSA, ResourceQuota/LimitRange, gemeinsame NetworkPolicies, RBAC/kubeconfig. Delegiert den Mesh/Ingress-Teil an eines der beiden Sub-Skripte. |
-| `create-namespace-istio.sh` | Istio-spezifischer Teil (istio-injection-Label, PeerAuthentication, AuthorizationPolicy, Sidecar, ServiceEntry). Wird von `create-namespace.sh` aufgerufen, kann aber auch eigenständig gegen einen bestehenden Namespace laufen. |
+| `create-namespace-istio.sh` | Istio-spezifischer Teil (istio-injection-Label, ValidatingAdmissionPolicies, PeerAuthentication, AuthorizationPolicy, Sidecar, externe Domain). Wird von `create-namespace.sh` aufgerufen, kann aber auch eigenständig gegen einen bestehenden Namespace laufen. |
 | `create-namespace-traefik.sh` | Traefik-spezifischer Teil (NetworkPolicy für Ingress/Egress, kein Mesh/mTLS). Wird von `create-namespace.sh` aufgerufen, kann aber auch eigenständig laufen. |
+| `delete-namespace.sh` | Löscht einen angelegten Namespace samt der Objekte außerhalb des Namespace (siehe [Löschen](#löschen)). |
+| `lib.sh` | Gemeinsame Funktionen und Einstellungen, wird von den anderen Skripten eingebunden. |
 
 Ob Istio oder Traefik verwendet wird, erkennt `create-namespace.sh` automatisch
 anhand des laufenden Clusters (istiod in `istio-system` bzw. `traefik`-Deployment
 im Namespace `traefik`); mit `--istio`/`--traefik` lässt sich das erzwingen.
-Laufen beide oder keines von beiden, bricht das Skript ohne Flag ab.
-
-Die Sub-Skripte erwarten Positionsargumente statt Flags:
-
-```
-./create-namespace-istio.sh   <namespace> <expose-ingress:true|false> [external-domain]
-./create-namespace-traefik.sh <namespace> <expose-ingress:true|false> [external-domain]
-```
 
 ## Nutzung
 
 ```
-./create-namespace.sh [--istio|--traefik] [--expose-ingress] [--yes] <namespace> [external-domain]
+./create-namespace.sh [Optionen] <namespace> [external-domain]
 ```
 
 - `--istio` / `--traefik`: Erzwingt den Modus statt Auto-Erkennung.
 - `--expose-ingress`: Erlaubt zusätzlich Traffic vom jeweiligen Ingress-Namespace
   (`istio-ingress` bzw. `traefik`), nötig für öffentlich gehostete Dienste. Ohne
   dieses Flag bleibt der Namespace vollständig isoliert.
-- `--yes` / `-y`: Überspringt die Bestätigungsabfrage bei kind-Clustern mit altem
+- `--rotate-token`: Legt den ServiceAccount neu an, damit alle bisher
+  ausgestellten Tokens ungültig werden (siehe [Token](#token)).
+- `-y`, `--yes`: Überspringt die Bestätigungsabfrage bei kind-Clustern mit altem
   kindnet (für Automatisierung).
-- `<namespace>`: Name des anzulegenden Namespace (muss gültiger k8s-Name sein).
-- `[external-domain]`: Optionale externe Domain, für die Egress auf Port 443
-  erlaubt wird. Es ist genau eine Domain möglich.
+- `-h`, `--help`: Zeigt die Hilfe.
+- `<namespace>`: Name des anzulegenden Namespace (muss ein gültiger k8s-Name sein).
+- `[external-domain]`: Optionaler Hostname, für den Egress auf Port 443 erlaubt
+  wird, z. B. `api.stripe.com`. Keine IP-Adressen, keine Wildcards.
 
 Beispiele:
 
@@ -73,6 +60,11 @@ Beispiele:
 ./create-namespace.sh --istio payments api.stripe.com
 ```
 
+Das Skript kann beliebig oft gegen denselben Namespace laufen. Fehlt beim
+erneuten Lauf `--expose-ingress` oder die Domain, entfernt es die zugehörigen
+Freigaben wieder. Auch ein Wechsel zwischen `--istio` und `--traefik` räumt die
+Reste des anderen Modus ab.
+
 Der ServiceAccount-Zugriff wird nach `namespaces/<namespace>.kubeconfig`
 geschrieben (600, per .gitignore von git ausgeschlossen):
 
@@ -80,128 +72,154 @@ geschrieben (600, per .gitignore von git ausgeschlossen):
 KUBECONFIG=namespaces/<namespace>.kubeconfig kubectl get pods
 ```
 
-Das Token ist ein Jahr gültig (`kubectl create token --duration=8760h`). Ein
-erneuter Lauf des Skripts stellt ein neues Token aus und überschreibt die Datei.
+### Einstellungen
 
-Mit `--expose-ingress` ist nur der Netzwerkpfad vom Ingress-Namespace offen. Das
-Routing selbst (Gateway und VirtualService bei Istio, IngressRoute oder Ingress
-bei Traefik) legt der Namespace-Owner mit der kubeconfig selbst an.
+Diese Umgebungsvariablen überschreiben die Vorgaben:
 
-### Erneut ausführen und Modus wechseln
+| Variable | Vorgabe | Bedeutung |
+|----------|---------|-----------|
+| `QUOTA_REQUESTS_CPU` | `2` | ResourceQuota `requests.cpu` |
+| `QUOTA_REQUESTS_MEMORY` | `2Gi` | ResourceQuota `requests.memory` |
+| `QUOTA_REQUESTS_EPHEMERAL_STORAGE` | `4Gi` | ResourceQuota `requests.ephemeral-storage` |
+| `QUOTA_LIMITS_CPU` | `4` | ResourceQuota `limits.cpu` |
+| `QUOTA_LIMITS_MEMORY` | `4Gi` | ResourceQuota `limits.memory` |
+| `QUOTA_LIMITS_EPHEMERAL_STORAGE` | `8Gi` | ResourceQuota `limits.ephemeral-storage` |
+| `QUOTA_PODS` | `20` | ResourceQuota `pods` |
+| `REGISTRY_NAMESPACE` | `registry` | Namespace der lokalen Registry |
+| `REGISTRY_PORT` | `5000` | Port der lokalen Registry |
+| `ISTIO_INGRESS_NAMESPACE` | `istio-ingress` | Namespace des Istio-Ingress-Gateways |
+| `ISTIO_EGRESS_NAMESPACE` | `istio-egress` | Namespace des Istio-Egress-Gateways |
+| `ISTIO_EGRESS_SELECTOR` | `egressgateway` | Wert des Labels `istio` am Egress-Gateway |
+| `TRAEFIK_NAMESPACE` | `traefik` | Namespace von Traefik |
 
-Alle Skripte sind idempotent. Ein zweiter Lauf gleicht den Namespace an die
-neuen Argumente an:
-
-- ohne `--expose-ingress` entfernt er die Ingress-Freigabe eines früheren Laufs
-- ohne `external-domain` entfernt er ServiceEntry und Egress-Freigabe
-- ein Wechsel von Istio zu Traefik entfernt das `istio-injection`-Label, die
-  Istio-spezifischen NetworkPolicies und das Binding der
-  ValidatingAdmissionPolicy und setzt PSA wieder auf "restricted"
-- ein Wechsel von Traefik zu Istio entfernt `allow-ingress-traefik`
-
-PeerAuthentication, AuthorizationPolicy und Sidecar bleiben beim Wechsel zu
-Traefik als Ressourcen liegen. Ohne injizierten Sidecar sind sie wirkungslos.
-
-### Namespace entfernen
+Beispiel mit größerem Quota für den Istio-Modus:
 
 ```
-kubectl delete namespace <namespace>
-kubectl delete validatingadmissionpolicybinding closed-namespace-istio-psa-guard-<namespace> --ignore-not-found
-rm namespaces/<namespace>.kubeconfig
+QUOTA_LIMITS_CPU=16 QUOTA_LIMITS_MEMORY=16Gi ./create-namespace.sh --istio payments
 ```
 
-Das Binding ist cluster-weit und verschwindet nicht mit dem Namespace. Die
-ClusterRole `closed-namespace-admin` und die ValidatingAdmissionPolicy
-`closed-namespace-istio-psa-guard` teilen sich alle geschlossenen Namespaces;
-sie bleiben stehen.
+Die Namespace-Variablen müssen bei jedem Lauf gleich gesetzt sein, auch bei
+`delete-namespace.sh`. Sonst findet das Skript die Objekte aus früheren Läufen nicht.
 
-## Was angelegt wird
+## Was im Namespace gilt
 
-### Gemeinsamer Teil (beide Modi)
+- **Pod Security Admission**: Im Traefik-Modus "restricted". Workloads laufen
+  non-root, fügen keine Capabilities hinzu, nutzen kein Privilege-Escalation und
+  brauchen `seccompProfile: RuntimeDefault`. Im Istio-Modus "privileged" mit der
+  ValidatingAdmissionPolicy als Ausgleich (siehe oben).
+- **NetworkPolicies**: `default-deny-all` für Ingress und Egress, Ausnahmen für
+  Traffic innerhalb des Namespace, DNS nach `kube-system`, die Registry und je nach
+  Modus Istio-Kontrollebene, Ingress-Namespace und externe Domain.
+- **RBAC**: Der ServiceAccount `<namespace>-admin` bekommt per RoleBinding nur im
+  eigenen Namespace die ClusterRole `closed-namespace-admin`. Sie ist enger als die
+  eingebaute `admin`-Rolle: Workloads, Services, Secrets, ConfigMaps, Ingresses und
+  Istio-Routing darf er verwalten. NetworkPolicy, ResourceQuota, LimitRange,
+  PeerAuthentication, AuthorizationPolicy, Sidecar, ServiceEntry und Endpoints darf
+  er nur lesen. Roles, RoleBindings und EndpointSlices fehlen ganz. Schreibrecht auf
+  Endpoints würde es erlauben, über einen eigenen Service samt Ingress Traffic an
+  Pods in fremden Namespaces zu leiten (CVE-2021-25740).
+- **default-ServiceAccount**: ohne Token-Automount.
+- **exportTo (Istio-Modus)**: VirtualService und DestinationRule, die ein
+  ServiceAccount des Namespace anlegt, brauchen ein `exportTo` mit nur `.`, dem
+  eigenen Namespace oder dem Ingress-Namespace. Ohne `exportTo` gelten sie für das
+  ganze Mesh und könnten das Routing anderer Namespaces überschreiben. Eine
+  VirtualService für das Ingress-Gateway sieht so aus:
 
-| Ressource | Inhalt |
-|-----------|--------|
-| Namespace | PSA-Labels `enforce`/`audit`/`warn` = `restricted` |
-| ResourceQuota `<ns>-quota` | requests: 2 CPU, 2Gi RAM, 4Gi ephemeral; limits: 4 CPU, 4Gi RAM, 8Gi ephemeral; max. 20 Pods |
-| LimitRange `<ns>-limits` | pro Container Default-Request 50m/64Mi, Default-Limit 200m/128Mi, Maximum 2 CPU/1Gi (deckt den Istio-Sidecar ab) |
-| NetworkPolicy `default-deny-all` | blockt Ingress und Egress für alle Pods |
-| NetworkPolicy `allow-intra-namespace` | Ingress und Egress innerhalb des Namespace |
-| NetworkPolicy `allow-dns-egress` | Egress nach `kube-system`, Port 53 UDP/TCP |
-| NetworkPolicy `allow-registry-egress` | Egress zum Namespace `registry`, Port 5000 (lokale Registry) |
-| ServiceAccount `default` | `automountServiceAccountToken: false` |
-| ServiceAccount `<ns>-admin` | eigener Zugang für den Namespace-Owner, ebenfalls ohne Automount |
-| RoleBinding `<ns>-admin-binding` | bindet `<ns>-admin` nur im eigenen Namespace an `closed-namespace-admin` |
-| ClusterRole `closed-namespace-admin` | siehe [RBAC](#rbac) |
+  ```yaml
+  spec:
+    hosts: ["app.example.com"]
+    exportTo: [".", "istio-ingress"]
+    gateways: [app]
+  ```
 
-### Istio-Modus
+  Clusterweit lässt sich dasselbe über die meshConfig erreichen
+  (`defaultVirtualServiceExportTo: ["."]`, `defaultDestinationRuleExportTo: ["."]`).
+  Das ändert aber die Vorgabe für alle Namespaces im Mesh.
 
-| Ressource | Inhalt |
-|-----------|--------|
-| Namespace-Labels | `istio-injection=enabled`, PSA auf `privileged` |
-| ValidatingAdmissionPolicy `closed-namespace-istio-psa-guard` + Binding je Namespace | Ausgleich für die PSA-Herabstufung, siehe unten |
-| NetworkPolicy `allow-istio-controlplane-egress` | Egress nach `istio-system`, Ports 15012/15014 (istiod) |
-| NetworkPolicy `allow-ingressgateway` | nur mit `--expose-ingress`: Ingress aus `istio-ingress` |
-| PeerAuthentication `default` | mTLS STRICT |
-| AuthorizationPolicy `allow-same-namespace-only` | nur Quellen aus dem eigenen Namespace, mit `--expose-ingress` zusätzlich `istio-ingress` |
-| Sidecar `default` | `outboundTrafficPolicy: REGISTRY_ONLY` |
-| ServiceEntry `allow-external-domain` | nur mit Domain: Host auf Port 443 (TLS) |
-| NetworkPolicy `allow-external-domain-egress` | nur mit Domain: Egress auf die aufgelösten IPs, Port 443 |
+## Externe Domain
 
-Die NetworkPolicy für die Domain ist auch im Istio-Modus nötig, weil Envoy die
-Verbindung zur externen IP selbst aufbaut. Auf einer durchsetzenden CNI würde
-`default-deny-all` sie sonst blocken. Die eigentliche Einschränkung auf die
-Domain leisten ServiceEntry und REGISTRY_ONLY.
+### Istio mit Egress-Gateway
 
-### Traefik-Modus
+Läuft im Namespace `istio-egress` ein Egress-Gateway (Service mit Label
+`istio=egressgateway`), leitet das Skript den Traffic zur Domain über dieses
+Gateway:
 
-| Ressource | Inhalt |
-|-----------|--------|
-| NetworkPolicy `allow-ingress-traefik` | nur mit `--expose-ingress`: Ingress aus `traefik` |
-| NetworkPolicy `allow-external-domain-egress` | nur mit Domain: Egress auf die aufgelösten IPs, Port 443 |
+- Die NetworkPolicy erlaubt Egress nur zu den Gateway-Pods, nicht ins Internet.
+- Sidecar und Gateway sprechen mTLS, die Domain steht als SNI in dieser Verbindung.
+  Das Gateway sieht so, aus welchem Namespace die Verbindung kommt.
+- Eine AuthorizationPolicy `closed-ns-<namespace>` am Gateway lässt für den
+  Namespace nur die eigene Domain durch. Ohne sie könnte ein Pod über das
+  gemeinsame Gateway die Domain eines anderen Namespace erreichen.
+- ServiceEntry und VirtualService sind nur für den eigenen Namespace und das
+  Gateway sichtbar.
 
-Traefik ist ein reiner Ingress-Controller. Es gibt kein mTLS, keine L7-Policies
-und keine FQDN-basierte Egress-Kontrolle; die Isolation hängt vollständig an
-der NetworkPolicy und damit an der CNI.
+Weil das Gateway die Domain selbst auflöst, entfällt das IP-Pinning. Rotierende
+IP-Pools wie bei github.com sind damit kein Problem.
 
-## Sicherheitsmodell
+Egress-Gateway installieren (Helm, wie das Ingress-Gateway):
 
-### RBAC
+```
+helm upgrade --install istio-egressgateway istio/gateway \
+    -n istio-egress --create-namespace --wait --set service.type=ClusterIP
+```
 
-Die eingebaute ClusterRole `admin` erlaubt Schreibzugriff auf NetworkPolicies
-sowie auf Roles und RoleBindings im eigenen Namespace. Ein ServiceAccount mit
-dieser Rolle könnte seine eigene Isolation aufheben. `closed-namespace-admin`
-ist deshalb enger:
+Bestehende Namespaces stellt ein erneuter Lauf von `create-namespace.sh` um.
 
-- Vollzugriff auf übliche Workload-Ressourcen: Pods (inkl. log, exec,
-  portforward), Services, ConfigMaps, Secrets, PVCs, ServiceAccounts,
-  Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, HPAs, PDBs, Ingresses,
-  VirtualServices, Gateways, DestinationRules
-- nur lesend: NetworkPolicies, ResourceQuota, LimitRange, PeerAuthentication,
-  AuthorizationPolicy, Sidecar, ServiceEntry
-- kein Zugriff auf Roles, RoleBindings und ClusterRoles
+### Istio ohne Egress-Gateway und Traefik
 
-### PSA im Istio-Modus
+Ohne Egress-Gateway löst das Skript die Domain beim Lauf fünfmal auf und erlaubt
+Egress auf Port 443 nur zu den gefundenen IPv4-Adressen. Im Istio-Modus kommt eine
+ServiceEntry dazu, damit der Sidecar trotz REGISTRY_ONLY durchlässt.
 
-Die klassische Sidecar-Injection fügt den Init-Container `istio-init` ein, der
-`NET_ADMIN`/`NET_RAW` für die iptables-Umleitung braucht. Weder "restricted"
-noch "baseline" lassen das zu, also stuft das Istio-Skript PSA auf
-"privileged" herab. Die ValidatingAdmissionPolicy prüft stattdessen bei
-CREATE und UPDATE von Pods und `pods/ephemeralcontainers` (`kubectl debug`):
+Domains mit mehreren oder wechselnden A-Records (github.com u. v. a.) schlagen
+dabei sporadisch fehl, wenn ein Resolver im Cluster eine IP bekommt, die beim Lauf
+nicht dabei war. Ein erneuter Lauf hilft nur für den Moment. Traefik hat keine
+FQDN-basierte Egress-Kontrolle, im Istio-Modus löst das Egress-Gateway das
+Problem.
 
-- kein `hostNetwork`, `hostPID`, `hostIPC`, keine `hostPath`-Volumes
-- keine privilegierten Container, auch nicht als Init- oder Ephemeral-Container
-- nur die Capabilities, die PSA "baseline" erlaubt
-- `NET_ADMIN`/`NET_RAW` nur für Init-Container namens `istio-init` oder
-  `istio-validation` in Pods mit der Annotation `sidecar.istio.io/status`
+## Token
 
-Zur verbleibenden Lücke siehe [Einschränkungen](#einschränkungen).
+Die kubeconfig enthält ein Token mit einem Jahr Laufzeit
+(`kubectl create token --duration=8760h`). Jeder Lauf von `create-namespace.sh`
+stellt ein neues Token aus und schreibt die kubeconfig neu. Ältere Tokens bleiben
+bis zu ihrem Ablauf gültig. Wer eine weitergegebene kubeconfig sperren will, ruft
+das Skript mit `--rotate-token` auf. Dann löscht es den ServiceAccount und legt ihn
+neu an. Gebundene Tokens hängen an der UID des ServiceAccount und werden damit
+ungültig. Weil der API-Server erfolgreiche Token-Prüfungen kurz zwischenspeichert,
+funktioniert ein altes Token danach noch etwa 10 Sekunden (gemessen auf kind v0.33).
+
+## Löschen
+
+```
+./delete-namespace.sh [--yes] <namespace>
+```
+
+Löscht den Namespace und wartet, bis er weg ist. Danach entfernt es die
+ValidatingAdmissionPolicyBindings des Namespace, die AuthorizationPolicy am
+Egress-Gateway und die kubeconfig. Die ClusterRole `closed-namespace-admin` und die
+ValidatingAdmissionPolicies löscht es, sobald kein anderer Namespace sie mehr nutzt.
+
+Das Skript löscht nur Namespaces mit dem Label
+`app.kubernetes.io/managed-by=create-closed-namespace`. Namespaces aus einer älteren
+Version von `create-namespace.sh` bekommen das Label durch einen erneuten Lauf.
+
+## Lokale Registry
+
+Die NetworkPolicy `allow-registry-egress` erlaubt Egress zum Namespace `registry`
+auf Port 5000.
+
+- **kind**: Die Registry ist meist ein Docker-Container außerhalb des Clusters, im
+  Namespace `registry` steht nur ein ExternalName-Service. Die Regel greift dann
+  nicht. Image-Pulls laufen über containerd auf dem Node und sind von den
+  NetworkPolicies ohnehin nicht betroffen.
+- **k3s**: Die Registry läuft als Deployment im Namespace `registry`. Hier greift die
+  Regel. Ohne sie könnten Build-Pods (Tekton, Kaniko) nicht pushen oder pullen.
 
 ## Tests
 
 Die Tests liegen unter [tests/](tests/) und laufen als Integrationstests gegen
-einen echten, laufenden Cluster (kind oder k3s), und zwar gegen den aktuellen
-kubectl-Context. Sie legen echte Test-Namespaces mit Prefix `cnstest-` an und
-räumen diese am Ende wieder auf.
+einen echten, laufenden Cluster (kind oder k3s). Sie legen echte Test-Namespaces
+mit Prefix `cnstest-` an und räumen diese am Ende wieder auf.
 
 ```
 ./tests/test-create-namespace.sh
@@ -209,27 +227,20 @@ räumen diese am Ende wieder auf.
 
 Das ist der Haupttest: Er deckt den gemeinsamen, modusunabhängigen Teil ab
 (PSA, ResourceQuota/LimitRange, gemeinsame NetworkPolicies, RBAC/kubeconfig,
-gesperrter Egress zum API-Server, Auto-Erkennung, Idempotenz, Validierung) und
-ruft anschließend die beiden Subtests auf:
+Auto-Erkennung, Idempotenz, Validierung, Umgebungsvariablen, Token-Rotation,
+kubeconfig mit CA-Datei, `delete-namespace.sh`) und ruft anschließend die beiden
+Subtests auf:
 
-- `tests/test-create-namespace-istio.sh`: Istio-Isolation inkl.
-  ValidatingAdmissionPolicy und echter Pod-Konnektivität (übersprungen, falls
-  kein istiod im Cluster läuft).
+- `tests/test-create-namespace-istio.sh`: Istio-Isolation inkl. echter
+  Pod-Konnektivität, exportTo-Policy und, falls ein Egress-Gateway läuft, der
+  Sperre fremder Domains am Gateway (übersprungen, falls kein istiod im Cluster läuft).
 - `tests/test-create-namespace-traefik.sh`: Traefik/NetworkPolicy-Isolation
-  inkl. echter Pod-Konnektivität (läuft auch ohne installiertes Traefik, testet
-  dann nur die reine Ressourcenerzeugung).
-
-Die Konnektivitätstests prüfen `github.com` als erlaubte und `example.org` als
-gesperrte Domain. Auf kind mit altem kindnet sind die Ergebnisse im
-Traefik-Modus nicht aussagekräftig, weil dort keine NetworkPolicy greift.
+  inkl. echter Pod-Konnektivität und Wechsel von Istio zu Traefik (läuft auch ohne
+  installiertes Traefik, testet dann nur die reine Ressourcenerzeugung).
 
 Beide Subtests können auch eigenständig ausgeführt werden. Gemeinsame
-Hilfsfunktionen (Assertions, Testpod-Deployment) liegen in
-`tests/test-lib.sh` und werden von den drei Testskripten eingebunden.
-
-Nicht abgedeckt sind die Fehlerpfade "weder Istio noch Traefik" bzw. "beide
-gefunden" und die Bestätigungsabfrage bei altem kindnet, weil sie die laufende
-Cluster-Installation verändern würden.
+Hilfsfunktionen (Assertions, Testpod-Deployment, Aufräumen) liegen in
+`tests/test-lib.sh` und werden von den Testskripten eingebunden.
 
 Externe Hostnamen fragen die Tests als FQDN mit abschließendem Punkt an
 (`https://github.com.`). kind übernimmt die Search-Domains des Hosts, und
@@ -241,26 +252,14 @@ NXDOMAIN. Dann löst der musl-Resolver im curl-Image den eigentlichen Namen nie 
 [integration-tests/test-httptester.sh](integration-tests/test-httptester.sh)
 startet echte Anwendungs-Pods ([httptester](https://github.com/wlanboy/httptester))
 in geschlossenen Namespaces und löst die Verbindungen über deren Web-API aus.
-Geprüft werden je Modus:
-
-| Verbindung | Erwartung |
-|------------|-----------|
-| Intra-Namespace (client → app) | erlaubt |
-| DNS aus dem geschlossenen Namespace | erlaubt |
-| Egress auf die erlaubte Domain (`github.com`) | erlaubt |
-| Egress auf eine andere Domain (`example.org`) | blockiert |
-| Egress in einen anderen Namespace | blockiert |
-| Egress zum Kubernetes-API-Server | blockiert |
-| Ingress aus einem anderen Namespace | blockiert |
-| Ingress über den Ingress-Namespace (`--expose-ingress`) | erlaubt |
-| derselbe Ingress nach erneutem Lauf ohne Flag | blockiert |
-| root-Pod im Traefik-Modus (PSA "restricted") | abgelehnt |
-
-Im Istio-Modus läuft der Ingress über den echten `istio-ingressgateway`
-(Gateway und VirtualService, Zugriff per `kubectl port-forward` auf einen freien
-lokalen Port). Ohne installiertes Traefik übernimmt ein httptester im Namespace
-`traefik` die Rolle des Ingress-Controllers (nur wenn es diesen Namespace noch
-nicht gibt). Der Istio-Teil läuft nur, wenn istiod im Cluster läuft.
+Geprüft werden je Modus: Intra-Namespace, DNS, erlaubte und gesperrte externe
+Domain, Egress in andere Namespaces und zum API-Server, Ingress aus fremden
+Namespaces, Ingress über den Ingress-Namespace (`--expose-ingress`) und das
+Entfernen der Freigaben bei einem erneuten Lauf ohne Flag bzw. Domain. Im
+Istio-Modus läuft der Ingress über den echten `istio-ingressgateway`, Gateway und
+VirtualService legt dabei der Tenant mit seiner kubeconfig an. Ohne
+installiertes Traefik übernimmt ein httptester im Namespace `traefik` die Rolle
+des Ingress-Controllers (nur wenn es diesen Namespace noch nicht gibt).
 
 Das Image wird lokal gebaut und in den Cluster geladen:
 
@@ -274,8 +273,6 @@ Ein anderes Image lässt sich mit `HTTPTESTER_IMAGE=<image>` setzen.
 
 ## Einschränkungen
 
-### Kein Zugriff auf den API-Server
-
 Kein Egress-Pfad zum Kubernetes-API-Server vorgesehen. Die gemeinsamen
 NetworkPolicies (`default-deny-all` + Ausnahmen für Intra-Namespace, DNS nach
 `kube-system`, Registry) erlauben keinen Zugriff auf die `kubernetes`-Service-IP
@@ -284,11 +281,9 @@ Kubernetes-API sprechen müssen (z. B. Operatoren, CI-Runner), werden vom
 `default-deny-all` stillschweigend geblockt, sofern die NetworkPolicy von der
 CNI durchgesetzt wird (k3s und kind ab v0.24 ja, siehe oben).
 
-Wer den Zugriff braucht, muss eine zusätzliche NetworkPolicy den Egress zur
+Wer den Zugriff braucht, muss mit einer zusätzlichen NetworkPolicy den Egress zur
 `kubernetes.default.svc`-ClusterIP (Port 443) explizit erlauben. Test dazu:
 [tests/test-create-namespace.sh](tests/test-create-namespace.sh), Test 1b.
-
-### Verzögerte Durchsetzung auf kind
 
 kindnet setzt die NetworkPolicies für einen neuen Pod erst nach einigen
 Sekunden durch. Gemessen auf kind v0.33: Direkt nach dem Start war der
@@ -296,34 +291,11 @@ API-Server aus dem Pod noch erreichbar, nach etwa 6 Sekunden blockiert. Für
 Workloads, die schon in den ersten Sekunden nichts erreichen dürfen, reicht das
 nicht. Die Tests warten deshalb nach dem Pod-Start 10 Sekunden.
 
-### Externe Domain über gepinnte IPs
-
-Die NetworkPolicy für die externe Domain enthält die IPv4-Adressen, die das
-Skript beim Lauf auflöst (fünf Abfragen, zusammengeführt). Domains mit
-rotierenden IP-Pools wie `github.com` können später eine IP liefern, die nicht
-in der Liste steht; die Verbindung schlägt dann sporadisch fehl. Ein erneuter
-Lauf aktualisiert die Liste, behebt das aber nur für den Moment. Im
-Traefik-Modus ist das die einzige Egress-Kontrolle. Im Istio-Modus übernimmt
-die Domain-Einschränkung REGISTRY_ONLY, die Fehlschläge durch fehlende IPs
-treten dort aber genauso auf.
-
-Freigegeben wird nur Port 443, IPv6-Adressen werden nicht berücksichtigt.
-
-### Lokale Registry
-
-`allow-registry-egress` erwartet die Registry im Namespace `registry` auf
-Port 5000. Auf kind ist das typischerweise ein ExternalName-Service auf einen
-Docker-Container außerhalb des Clusters; dort greift die Regel nicht, und
-Image-Pulls über containerd sind von NetworkPolicies ohnehin nicht betroffen.
-Auf k3s mit einer Registry als Deployment im Namespace `registry` brauchen
-Build-Pods (z. B. Kaniko) diese Regel zum Pushen und Pullen.
-
-### Sidecar-Limits im Istio-Modus
-
 Im Istio-Modus passt ohne weitere Angaben nur ein Pod in die ResourceQuota. Der
 injizierte Sidecar setzt `limits.cpu=2`/`limits.memory=1Gi` pro Pod, das Quota
 erlaubt `limits.cpu=4`. Workloads sollten die Sidecar-Limits per Annotation
-verkleinern:
+verkleinern, alternativ das Quota per `QUOTA_LIMITS_CPU`/`QUOTA_LIMITS_MEMORY`
+anheben:
 
 ```yaml
 metadata:
@@ -334,12 +306,19 @@ metadata:
     sidecar.istio.io/proxyMemoryLimit: 256Mi
 ```
 
-### Erkennung des Istio-Init-Containers
-
 Die ValidatingAdmissionPolicy erkennt Istios Init-Container am Namen und an der
 Annotation `sidecar.istio.io/status`. Wer einen Pod selbst schreibt, kann beides
 setzen und so `NET_ADMIN`/`NET_RAW` bekommen. Diese Lücke schließt nur istio-cni,
 weil dann kein Container mehr diese Capabilities braucht.
+
+Ein Tenant darf Istio-`Gateway`-Ressourcen anlegen, um Dienste über das
+Ingress-Gateway zu veröffentlichen. Die exportTo-Policy verhindert nicht, dass er
+dabei einen Hostnamen belegt, den ein anderer Namespace schon nutzt. Wer das
+ausschließen will, braucht eine Policy, die Hostnamen pro Namespace vorgibt.
+
+Ohne ValidatingAdmissionPolicy (Kubernetes < 1.30) fehlen im Istio-Modus beide
+Policies: PSA ist dann "privileged" ohne Ausgleich, und VirtualServices dürfen
+mesh-weit exportiert werden. Das Skript warnt in diesem Fall.
 
 ## Lizenz
 
