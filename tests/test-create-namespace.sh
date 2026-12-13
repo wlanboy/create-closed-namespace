@@ -33,8 +33,7 @@ cleanup() {
     echo ""
     echo "[common] Räume Test-Namespaces auf..."
     for ns in "${TEST_NAMESPACES[@]}"; do
-        kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
-        rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
+        cleanup_test_namespace "$ns"
     done
 }
 trap cleanup EXIT
@@ -58,6 +57,8 @@ TEST_NAMESPACES+=("$NS1")
 if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1"; then
     assert_eq "Namespace hat PSA enforce=restricted" "restricted" \
         "$(kubectl get namespace "$NS1" -o jsonpath="{.metadata.labels['pod-security\.kubernetes\.io/enforce']}")"
+    assert_eq "Namespace hat Label managed-by=create-closed-namespace" "create-closed-namespace" \
+        "$(kubectl get namespace "$NS1" -o jsonpath="{.metadata.labels['app\.kubernetes\.io/managed-by']}")"
     assert_get "ResourceQuota existiert" resourcequota "${NS1}-quota" -n "$NS1"
     assert_eq "ResourceQuota begrenzt requests.ephemeral-storage" "4Gi" \
         "$(kubectl get resourcequota "${NS1}-quota" -n "$NS1" -o jsonpath='{.spec.hard.requests\.ephemeral-storage}')"
@@ -96,6 +97,10 @@ if run_create "create-namespace.sh --traefik --yes $NS1" --traefik --yes "$NS1";
         assert_kubeconfig_denied "SA darf ResourceQuota NICHT ändern" "$KCFG" auth can-i update resourcequotas -n "$NS1"
         assert_kubeconfig_denied "SA darf KEINE RoleBindings anlegen (keine RBAC-Selbstbedienung)" "$KCFG" auth can-i create rolebindings -n "$NS1"
         assert_kubeconfig_denied "SA darf KEINE Roles anlegen (keine RBAC-Selbstbedienung)" "$KCFG" auth can-i create roles -n "$NS1"
+        # CVE-2021-25740: eigene Endpoints könnten auf Pods in fremden Namespaces zeigen.
+        assert_kubeconfig_ok "SA darf Endpoints LESEN" "$KCFG" auth can-i get endpoints -n "$NS1"
+        assert_kubeconfig_denied "SA darf Endpoints NICHT anlegen (CVE-2021-25740)" "$KCFG" auth can-i create endpoints -n "$NS1"
+        assert_kubeconfig_denied "SA darf EndpointSlices NICHT anlegen (CVE-2021-25740)" "$KCFG" auth can-i create endpointslices.discovery.k8s.io -n "$NS1"
     else
         fail "kubeconfig-Datei namespaces/${NS1}.kubeconfig wurde geschrieben"
     fi
@@ -160,6 +165,110 @@ run_create "create-namespace.sh erneut gegen $NS1 (Idempotenz)" --traefik --yes 
 # ---------------------------------------------------------------------------
 section "Test 4: Validierung ungültiger Namespace-Name"
 run_create_expect_failure "create-namespace.sh lehnt 'Invalid_NS' ab" --istio --yes "Invalid_NS"
+run_create_expect_failure "create-namespace.sh lehnt Domain mit Sonderzeichen ab (YAML-Injection)" \
+    --traefik --yes "${PREFIX}-x" 'evil.com"'
+run_create_expect_failure "create-namespace.sh lehnt IP-Adresse als Domain ab" --traefik --yes "${PREFIX}-x" 1.2.3.4
+run_create_expect_failure "create-namespace.sh lehnt unbekannte Option '--expose' ab" --expose --yes "${PREFIX}-x"
+if grep -q "Unbekannte Option '--expose'" /tmp/cnstest-out.log; then
+    pass "Fehlermeldung nennt die unbekannte Option"
+else
+    fail "Fehlermeldung nennt die unbekannte Option [siehe /tmp/cnstest-out.log]"
+fi
+if "$CREATE" --help >/tmp/cnstest-out.log 2>&1 && grep -q -- '--rotate-token' /tmp/cnstest-out.log; then
+    pass "--help beendet mit 0 und zeigt die Optionen"
+else
+    fail "--help beendet mit 0 und zeigt die Optionen"
+fi
+if QUOTA_LIMITS_CPU='4; rm' "$CREATE" --traefik --yes "${PREFIX}-x" >/tmp/cnstest-out.log 2>&1; then
+    fail "ungültiger Quota-Wert aus Umgebungsvariable wird abgelehnt"
+else
+    pass "ungültiger Quota-Wert aus Umgebungsvariable wird abgelehnt"
+fi
+assert_not_get "Kein Namespace bei abgelehnten Aufrufen angelegt" namespace "${PREFIX}-x"
+
+# ---------------------------------------------------------------------------
+# Test 5: Einstellungen per Umgebungsvariable
+# ---------------------------------------------------------------------------
+section "Test 5: Quota per Umgebungsvariable"
+NS5="${PREFIX}-env"
+TEST_NAMESPACES+=("$NS5")
+if QUOTA_PODS=7 QUOTA_LIMITS_CPU=8 run_create "QUOTA_PODS=7 QUOTA_LIMITS_CPU=8 create-namespace.sh --traefik $NS5" \
+    --traefik --yes "$NS5"; then
+    assert_eq "ResourceQuota pods=7" "7" \
+        "$(kubectl get resourcequota "${NS5}-quota" -n "$NS5" -o jsonpath='{.spec.hard.pods}')"
+    assert_eq "ResourceQuota limits.cpu=8" "8" \
+        "$(kubectl get resourcequota "${NS5}-quota" -n "$NS5" -o jsonpath='{.spec.hard.limits\.cpu}')"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 6: --rotate-token macht alte Tokens ungültig
+# ---------------------------------------------------------------------------
+section "Test 6: Token-Rotation (--rotate-token)"
+KCFG1="$ROOT_DIR/namespaces/${NS1}.kubeconfig"
+OLD_KCFG=$(mktemp /tmp/cnstest-old-XXXXXX.kubeconfig)
+cp "$KCFG1" "$OLD_KCFG"
+run_create "create-namespace.sh erneut ohne --rotate-token" --traefik --yes "$NS1"
+assert_kubeconfig_ok "altes Token bleibt ohne --rotate-token gültig" "$OLD_KCFG" get pods -n "$NS1"
+if run_create "create-namespace.sh --rotate-token $NS1" --traefik --rotate-token --yes "$NS1"; then
+    # Der API-Server cached erfolgreiche Token-Prüfungen etwa 10 s (gemessen auf
+    # kind v0.33), so lange bleibt das alte Token noch gültig.
+    for _ in $(seq 1 10); do
+        KUBECONFIG="$OLD_KCFG" kubectl get pods -n "$NS1" &>/dev/null || break
+        sleep 2
+    done
+    assert_kubeconfig_denied "altes Token ist nach --rotate-token ungültig (nach max. 20 s)" "$OLD_KCFG" get pods -n "$NS1"
+    assert_kubeconfig_ok "neue kubeconfig funktioniert nach --rotate-token" "$KCFG1" get pods -n "$NS1"
+fi
+rm -f "$OLD_KCFG"
+
+# ---------------------------------------------------------------------------
+# Test 7: kubeconfig mit CA als Dateipfad (certificate-authority: statt -data)
+# ---------------------------------------------------------------------------
+section "Test 7: Quell-kubeconfig mit CA-Datei statt eingebetteter CA"
+NS7="${PREFIX}-cafile"
+TEST_NAMESPACES+=("$NS7")
+CA_TMP_DIR=$(mktemp -d /tmp/cnstest-ca-XXXXXX)
+kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' \
+    | base64 -d > "$CA_TMP_DIR/ca.crt"
+kubectl config view --minify --raw > "$CA_TMP_DIR/config"
+CA_CLUSTER=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+KUBECONFIG="$CA_TMP_DIR/config" kubectl config set-cluster "$CA_CLUSTER" \
+    --certificate-authority="$CA_TMP_DIR/ca.crt" >/dev/null
+KUBECONFIG="$CA_TMP_DIR/config" kubectl config unset "clusters.${CA_CLUSTER}.certificate-authority-data" >/dev/null
+if KUBECONFIG="$CA_TMP_DIR/config" run_create "create-namespace.sh mit CA-Datei in der Quell-kubeconfig" \
+    --traefik --yes "$NS7"; then
+    assert_kubeconfig_ok "erzeugte kubeconfig funktioniert (CA eingebettet)" \
+        "$ROOT_DIR/namespaces/${NS7}.kubeconfig" get pods -n "$NS7"
+fi
+rm -rf "$CA_TMP_DIR"
+
+# ---------------------------------------------------------------------------
+# Test 8: delete-namespace.sh
+# ---------------------------------------------------------------------------
+section "Test 8: delete-namespace.sh"
+DELETE="$ROOT_DIR/delete-namespace.sh"
+FOREIGN_NS="${PREFIX}-foreign"
+TEST_NAMESPACES+=("$FOREIGN_NS")
+kubectl create namespace "$FOREIGN_NS" >/dev/null
+if "$DELETE" --yes "$FOREIGN_NS" >/tmp/cnstest-out.log 2>&1; then
+    fail "delete-namespace.sh verweigert Namespace ohne managed-by-Label"
+else
+    pass "delete-namespace.sh verweigert Namespace ohne managed-by-Label"
+fi
+assert_get "fremder Namespace existiert weiterhin" namespace "$FOREIGN_NS"
+if "$DELETE" --yes "$NS5" >/tmp/cnstest-out.log 2>&1; then
+    pass "delete-namespace.sh --yes $NS5"
+    assert_not_get "Namespace $NS5 ist gelöscht" namespace "$NS5"
+    if [[ -e "$ROOT_DIR/namespaces/${NS5}.kubeconfig" ]]; then
+        fail "kubeconfig von $NS5 ist gelöscht"
+    else
+        pass "kubeconfig von $NS5 ist gelöscht"
+    fi
+    assert_get "ClusterRole closed-namespace-admin bleibt (andere Namespaces nutzen sie)" clusterrole closed-namespace-admin
+else
+    fail "delete-namespace.sh --yes $NS5 [siehe /tmp/cnstest-out.log]"
+    tail -20 /tmp/cnstest-out.log | sed 's/^/       /'
+fi
 
 # ---------------------------------------------------------------------------
 # Subtests: Istio + Traefik (jeweils eigener Prozess, eigene Namespaces,

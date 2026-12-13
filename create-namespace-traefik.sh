@@ -1,27 +1,28 @@
 #!/bin/bash
 set -euo pipefail
 
-# Traefik-spezifischer Teil von create-namespace.sh — wird von dort aufgerufen,
-# kann aber auch eigenständig gegen einen bereits mit create-namespace.sh
-# erstellten Namespace laufen.
+# Traefik-spezifischer Teil von create-namespace.sh. Wird von dort aufgerufen, kann
+# aber auch eigenständig gegen einen mit create-namespace.sh erstellten Namespace
+# laufen.
 #
-# Traefik ist ein reiner Ingress-Controller ohne Sidecar/Mesh (siehe
-# traefik/istio-vs-traefik.md) — anders als bei Istio gibt es hier:
-#   - kein mTLS zwischen Pods (PeerAuthentication existiert nicht)
-#   - keine L7-AuthorizationPolicy
-#   - keine Sidecar-Ressource / kein REGISTRY_ONLY-Egress-Lockdown
-#   - kein ServiceEntry für FQDN-basierten Egress
-# Die gesamte Durchsetzung läuft daher ausschließlich über NetworkPolicy (L3/L4) —
-# und die wird nur enforced, wenn die CNI das unterstützt (k3s und kind ab v0.24:
-# ja, kind vor v0.24: nein — siehe Ausgabe von create-namespace.sh).
+# Traefik ist ein reiner Ingress-Controller ohne Sidecar/Mesh. Anders als bei
+# Istio gibt es hier kein mTLS zwischen Pods, keine L7-AuthorizationPolicy, kein
+# REGISTRY_ONLY und keine FQDN-basierte Egress-Freigabe. Die gesamte Isolation läuft
+# über NetworkPolicy (L3/L4) und greift nur, wenn die CNI sie durchsetzt.
 #
 # Setzt:
+#   - Pod Security Admission "restricted" (falls der Namespace vorher im
+#     Istio-Modus lief)
 #   - NetworkPolicy Ingress vom Traefik-Namespace (nur mit expose-ingress)
 #   - NetworkPolicy Egress auf eine optionale externe Domain, als ipBlock über
-#     die aktuell aufgelösten IPs (Port 443) — best effort, siehe Warnung unten
+#     die beim Lauf aufgelösten IPs (Port 443)
 #
 # Nutzung:
 #   ./create-namespace-traefik.sh <namespace> <expose-ingress:true|false> [external-domain]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
     echo "Nutzung: $0 <namespace> <expose-ingress:true|false> [external-domain]"
@@ -31,23 +32,30 @@ fi
 NAMESPACE="$1"
 EXPOSE_INGRESS="$2"
 EXTERNAL_DOMAIN="${3:-}"
-TRAEFIK_NAMESPACE="traefik"
 
-if ! command -v kubectl &>/dev/null; then
-    echo "Fehler: kubectl ist nicht installiert"
-    exit 1
-fi
+require_kubectl
+validate_namespace "$NAMESPACE"
+validate_bool "expose-ingress" "$EXPOSE_INGRESS"
+[[ -z "$EXTERNAL_DOMAIN" ]] || validate_domain "$EXTERNAL_DOMAIN"
 
-# Falls der Namespace zuvor mit --istio angelegt wurde: Injection-Label wieder
-# entfernen, damit keine verwaisten Envoy-Sidecars in neue Pods injiziert werden.
+# Reste aus einem früheren Lauf im Istio-Modus entfernen: Injection-Label,
+# PSA-Herabstufung, VAP-Bindings, Istio-Ressourcen und die AuthorizationPolicy am
+# Egress-Gateway. Die Istio-Ressourcentypen gibt es ohne Istio nicht, daher
+# Fehler ignorieren.
 kubectl label namespace "$NAMESPACE" istio-injection- >/dev/null 2>&1 || true
-# Ebenso die ValidatingAdmissionPolicyBinding der PSA-Kompensationskontrolle aus dem
-# Istio-Modus aufräumen (siehe create-namespace-istio.sh) — sonst bleibt sie verwaist
-# an einem Namespace hängen, der inzwischen "restricted" durchsetzt und sie nicht braucht.
-kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${NAMESPACE}" \
+kubectl label namespace "$NAMESPACE" \
+    pod-security.kubernetes.io/enforce=restricted \
+    pod-security.kubernetes.io/audit=restricted \
+    pod-security.kubernetes.io/warn=restricted \
+    --overwrite >/dev/null
+kubectl delete validatingadmissionpolicybinding \
+    "closed-namespace-istio-psa-guard-${NAMESPACE}" "closed-namespace-istio-exportto-${NAMESPACE}" \
     --ignore-not-found >/dev/null 2>&1 || true
-# Die Egress-Freigabe zur Istio-Kontrollebene wird ohne Mesh nicht gebraucht.
-kubectl delete networkpolicy allow-istio-controlplane-egress allow-ingressgateway \
+kubectl delete serviceentry,gateway,virtualservice,destinationrule allow-external-domain \
+    -n "$NAMESPACE" --ignore-not-found >/dev/null 2>&1 || true
+kubectl delete authorizationpolicy "closed-ns-${NAMESPACE}" -n "$ISTIO_EGRESS_NAMESPACE" \
+    --ignore-not-found >/dev/null 2>&1 || true
+kubectl delete networkpolicy allow-istio-controlplane-egress allow-ingressgateway allow-egress-gateway \
     -n "$NAMESPACE" --ignore-not-found >/dev/null
 
 if [[ "$EXPOSE_INGRESS" == "true" ]]; then
@@ -74,74 +82,15 @@ else
 fi
 
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
-    echo "Löse '$EXTERNAL_DOMAIN' auf, um eine IP-basierte Egress-NetworkPolicy zu bauen..."
-    # Mehrfach auflösen und mergen: viele Domains (z.B. github.com) beantworten
-    # DNS-Anfragen mit wechselnden IPs aus einem Pool statt immer derselben Antwort
-    # (verifiziert: eine einmalige Auflösung traf nicht die IP, die ein anderer
-    # Resolver im Cluster kurz danach bekam). Mehrere Abfragen samplen einen
-    # größeren Teil des Pools, garantieren aber NICHT alle möglichen IPs — siehe
-    # Warnung unten.
-    RESOLVED_IPS=()
-    for _ in 1 2 3 4 5; do
-        mapfile -t -O "${#RESOLVED_IPS[@]}" RESOLVED_IPS < <(getent ahostsv4 "$EXTERNAL_DOMAIN" | awk '{print $1}')
-    done
-    mapfile -t RESOLVED_IPS < <(printf '%s\n' "${RESOLVED_IPS[@]}" | sort -u)
-    if [[ ${#RESOLVED_IPS[@]} -eq 0 ]]; then
-        echo "Fehler: '$EXTERNAL_DOMAIN' konnte nicht aufgelöst werden — keine Egress-Policy erstellt."
-        exit 1
-    fi
-    echo "  Aufgelöste IPs: ${RESOLVED_IPS[*]}"
-
-    IPBLOCK_YAML=""
-    for ip in "${RESOLVED_IPS[@]}"; do
-        IPBLOCK_YAML+="    - ipBlock:
-        cidr: ${ip}/32
-"
-    done
-
-    cat <<EOF | kubectl apply -f -
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-external-domain-egress
-  namespace: $NAMESPACE
-spec:
-  podSelector: {}
-  policyTypes:
-  - Egress
-  egress:
-  - to:
-$IPBLOCK_YAML
-    ports:
-    - protocol: TCP
-      port: 443
-EOF
+    apply_ip_egress_policy "$NAMESPACE" "$EXTERNAL_DOMAIN"
 else
     # Erneuter Lauf ohne external-domain: Freigabe aus einem früheren Lauf entfernen.
     kubectl delete networkpolicy allow-external-domain-egress -n "$NAMESPACE" --ignore-not-found >/dev/null
 fi
 
 echo ""
-echo "Traefik-Teil für Namespace '$NAMESPACE' abgeschlossen:"
-echo "  - Kein Mesh, kein mTLS, keine L7-Policies — die Isolation hängt vollständig"
-echo "    davon ab, dass die NetworkPolicy von der CNI durchgesetzt wird (k3s und"
-echo "    kind ab v0.24: ja; kind vor v0.24: nein — dort ist der Namespace faktisch"
-echo "    NICHT isoliert)."
+echo "Traefik-Teil für Namespace '$NAMESPACE' abgeschlossen."
 if [[ -n "$EXTERNAL_DOMAIN" ]]; then
-    echo "  - Egress auf '$EXTERNAL_DOMAIN' ist nur für die zum Erstellungszeitpunkt"
-    echo "    aufgelösten IPs freigegeben (${RESOLVED_IPS[*]})."
-    echo "    WARNUNG (empirisch bestätigt, nicht nur theoretisch): Domains mit mehreren"
-    echo "    oder rotierenden A-Records (github.com u.v.a.) können sporadisch fehlschlagen,"
-    echo "    weil ein anderer Client/Resolver im Cluster eine andere IP aus demselben Pool"
-    echo "    bekommt als die hier gepinnten. Skript bei Bedarf erneut ausführen (idempotent),"
-    echo "    das behebt es aber nur für den Moment — anders als bei Istio (ServiceEntry +"
-    echo "    REGISTRY_ONLY) gibt es hier keine FQDN-basierte, dynamische Egress-Kontrolle."
+    echo "  WARNUNG: '$EXTERNAL_DOMAIN' ist nur für die eben aufgelösten IPs freigegeben."
+    echo "    Bei rotierenden IPs schlagen Verbindungen sporadisch fehl (siehe readme.md)."
 fi
-if [[ "$EXPOSE_INGRESS" == "true" ]]; then
-    echo "  - Traffic vom Traefik-Namespace ('$TRAEFIK_NAMESPACE') ist erlaubt."
-    echo "    IngressRoute für den öffentlichen Zugriff fehlt noch (siehe"
-    echo "    traefik/install-traefik.sh als Vorlage)."
-fi
-echo ""
-echo "Prüfen mit:"
-echo "  kubectl get networkpolicy -n $NAMESPACE"

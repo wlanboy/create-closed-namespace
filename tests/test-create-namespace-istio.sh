@@ -32,9 +32,7 @@ cleanup() {
     echo ""
     echo "[istio-subtest] Räume Test-Namespaces auf..."
     for ns in "${TEST_NAMESPACES[@]}"; do
-        kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
-        kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${ns}" --ignore-not-found >/dev/null 2>&1
-        rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
+        cleanup_test_namespace "$ns"
     done
 }
 trap cleanup EXIT
@@ -116,6 +114,40 @@ deny|Container mit Capability SYS_ADMIN wird abgelehnt|{containers: [{name: main
 deny|selbst benannter 'istio-init' mit NET_ADMIN (ohne Istio-Injection) wird abgelehnt|{initContainers: [{name: istio-init, image: "curlimages/curl:latest", securityContext: {capabilities: {add: [NET_ADMIN]}}}], containers: [$VAP_MAIN]}
 allow|Baseline-Capability NET_BIND_SERVICE bleibt erlaubt|{containers: [{name: main, image: "curlimages/curl:latest", securityContext: {capabilities: {add: [NET_BIND_SERVICE]}}}]}
 EOF
+
+        # exportTo-Policy: greift für die ServiceAccounts des Namespace, also für
+        # die kubeconfig aus create-namespace.sh, nicht für Cluster-Admins.
+        section "Test 1c: exportTo-Policy für VirtualService/DestinationRule"
+        KCFG1="$ROOT_DIR/namespaces/${NS1}.kubeconfig"
+        while IFS='|' read -r expect desc kind spec; do
+            if KUBECONFIG="$KCFG1" kubectl apply --dry-run=server -n "$NS1" -f - >/dev/null 2>&1 <<EOF
+apiVersion: networking.istio.io/v1
+kind: $kind
+metadata:
+  name: exportto-probe
+spec: $spec
+EOF
+            then result="allow"; else result="deny"; fi
+            assert_eq "$desc" "$expect" "$result"
+        done <<EOF
+deny|Tenant: VirtualService ohne exportTo wird abgelehnt|VirtualService|{hosts: [app.other.svc.cluster.local], http: [{route: [{destination: {host: app.other.svc.cluster.local}}]}]}
+deny|Tenant: VirtualService mit exportTo '*' wird abgelehnt|VirtualService|{hosts: [app.other.svc.cluster.local], exportTo: ["*"], http: [{route: [{destination: {host: app.other.svc.cluster.local}}]}]}
+deny|Tenant: DestinationRule ohne exportTo wird abgelehnt|DestinationRule|{host: app.other.svc.cluster.local}
+allow|Tenant: VirtualService mit exportTo '.' wird angenommen|VirtualService|{hosts: [app], exportTo: ["."], http: [{route: [{destination: {host: app}}]}]}
+allow|Tenant: VirtualService mit exportTo '.' + Ingress-Namespace wird angenommen|VirtualService|{hosts: [app.example.test], exportTo: [".", "istio-ingress"], http: [{route: [{destination: {host: app}}]}]}
+EOF
+        if kubectl apply --dry-run=server -n "$NS1" -f - >/dev/null 2>&1 <<EOF
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: exportto-probe
+spec: {hosts: [app], http: [{route: [{destination: {host: app}}]}]}
+EOF
+        then
+            pass "Cluster-Admin: VirtualService ohne exportTo wird angenommen"
+        else
+            fail "Cluster-Admin: VirtualService ohne exportTo wird angenommen"
+        fi
     else
         echo "Übersprungen: ValidatingAdmissionPolicy wird von diesem Cluster nicht unterstützt."
     fi
@@ -137,21 +169,36 @@ if run_create "create-namespace.sh --istio --expose-ingress --yes $NS2 github.co
     assert_get "ServiceEntry allow-external-domain existiert" serviceentry allow-external-domain -n "$NS2"
     assert_eq "ServiceEntry Host = github.com" "github.com" \
         "$(kubectl get serviceentry allow-external-domain -n "$NS2" -o jsonpath='{.spec.hosts[0]}')"
-    assert_get "NetworkPolicy allow-external-domain-egress existiert (nötig auf k3s, siehe create-namespace-istio.sh)" \
-        networkpolicy allow-external-domain-egress -n "$NS2"
-    CIDR_COUNT=$(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
-        -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}' | wc -w)
-    if [[ "$CIDR_COUNT" -ge 1 ]]; then
-        pass "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR"
+    assert_eq "ServiceEntry ist nicht mesh-weit exportiert" "false" \
+        "$(kubectl get serviceentry allow-external-domain -n "$NS2" -o jsonpath='{.spec.exportTo}' | grep -q '\*' && echo true || echo false)"
+    if egress_gateway_present; then
+        echo "  (Egress-Gateway in $ISTIO_EGRESS_NAMESPACE gefunden, Route über das Gateway erwartet)"
+        assert_get "Gateway allow-external-domain existiert" gateway allow-external-domain -n "$NS2"
+        assert_get "VirtualService allow-external-domain existiert" virtualservice allow-external-domain -n "$NS2"
+        assert_get "DestinationRule allow-external-domain existiert" destinationrule allow-external-domain -n "$NS2"
+        assert_get "NetworkPolicy allow-egress-gateway existiert" networkpolicy allow-egress-gateway -n "$NS2"
+        assert_get "AuthorizationPolicy closed-ns-$NS2 am Egress-Gateway existiert" \
+            authorizationpolicy "closed-ns-$NS2" -n "$ISTIO_EGRESS_NAMESPACE"
+        assert_not_get "Kein IP-Pinning (allow-external-domain-egress) mit Egress-Gateway" \
+            networkpolicy allow-external-domain-egress -n "$NS2"
     else
-        fail "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR [0 gefunden]"
+        echo "  (kein Egress-Gateway gefunden, IP-Pinning erwartet)"
+        assert_get "NetworkPolicy allow-external-domain-egress existiert (nötig auf k3s, siehe create-namespace-istio.sh)" \
+            networkpolicy allow-external-domain-egress -n "$NS2"
+        CIDR_COUNT=$(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
+            -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}' | wc -w)
+        if [[ "$CIDR_COUNT" -ge 1 ]]; then
+            pass "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR"
+        else
+            fail "Egress-Policy enthält mindestens ein aufgelöstes ipBlock-CIDR [0 gefunden]"
+        fi
+        ZERO_CIDR_FOUND="false"
+        for c in $(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
+            -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}'); do
+            [[ "$c" == "0.0.0.0/0" ]] && ZERO_CIDR_FOUND="true"
+        done
+        assert_eq "Egress-Policy ist NICHT mehr pauschal 0.0.0.0/0 (IP-Pinning statt Blanket-Allow)" "false" "$ZERO_CIDR_FOUND"
     fi
-    ZERO_CIDR_FOUND="false"
-    for c in $(kubectl get networkpolicy allow-external-domain-egress -n "$NS2" \
-        -o jsonpath='{.spec.egress[0].to[*].ipBlock.cidr}'); do
-        [[ "$c" == "0.0.0.0/0" ]] && ZERO_CIDR_FOUND="true"
-    done
-    assert_eq "Egress-Policy ist NICHT mehr pauschal 0.0.0.0/0 (IP-Pinning statt Blanket-Allow)" "false" "$ZERO_CIDR_FOUND"
 
     section "Test 2b: Echte Pod-Konnektivität aus $NS2"
     if deploy_test_pod "$NS2"; then
@@ -162,6 +209,47 @@ if run_create "create-namespace.sh --istio --expose-ingress --yes $NS2 github.co
             "$NS2" "https://example.org."
     else
         fail "Test-Pod in $NS2 wurde nicht Ready [kubectl describe pod/curltest -n $NS2 für Details]"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Test 3: Egress-Gateway wird von mehreren Namespaces geteilt. NS3 gibt
+# example.org frei; ein Pod in NS2 (nur github.com) darf über das Gateway trotzdem
+# nicht an example.org kommen, auch nicht mit einer selbst angelegten
+# DestinationRule, die example.org als SNI zum Gateway schickt.
+# ---------------------------------------------------------------------------
+if egress_gateway_present && kubectl get pod curltest -n "$NS2" &>/dev/null; then
+    section "Test 3: Egress-Gateway, fremde Domain eines anderen Namespace"
+    NS3="${PREFIX}-3"
+    TEST_NAMESPACES+=("$NS3")
+    EGRESS_SVC_HOST="$(kubectl get service -n "$ISTIO_EGRESS_NAMESPACE" -l "istio=${ISTIO_EGRESS_SELECTOR:-egressgateway}" \
+        -o jsonpath='{.items[0].metadata.name}').${ISTIO_EGRESS_NAMESPACE}.svc.cluster.local"
+    if run_create "create-namespace.sh --istio --yes $NS3 example.org" --istio --yes "$NS3" example.org; then
+        if KUBECONFIG="$ROOT_DIR/namespaces/${NS2}.kubeconfig" kubectl apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: sni-trick
+  namespace: $NS2
+spec:
+  host: $EGRESS_SVC_HOST
+  exportTo: ["."]
+  trafficPolicy:
+    portLevelSettings:
+    - port: {number: 443}
+      tls: {mode: ISTIO_MUTUAL, sni: example.org}
+EOF
+        then
+            pass "Tenant kann eigene DestinationRule (exportTo '.') anlegen"
+        else
+            fail "Tenant kann eigene DestinationRule (exportTo '.') anlegen"
+        fi
+        # Die DestinationRule des Skripts entfernen, damit die des Tenants sicher greift.
+        kubectl delete destinationrule allow-external-domain -n "$NS2" >/dev/null
+        sleep 8
+        assert_curl_blocked "example.org über das Egress-Gateway mit fremder SNI wird blockiert (AuthorizationPolicy)" \
+            "$NS2" "https://example.org/" \
+            --connect-to "example.org:443:${EGRESS_SVC_HOST}:443"
     fi
 fi
 

@@ -35,15 +35,14 @@ cleanup() {
     echo ""
     echo "[traefik-subtest] Räume Test-Namespaces auf..."
     for ns in "${TEST_NAMESPACES[@]}"; do
-        kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
-        rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
+        cleanup_test_namespace "$ns"
     done
 }
 trap cleanup EXIT
 
 echo "=== Traefik-Subtest (Ziel-Cluster: $(kubectl config current-context)) ==="
 netpol_enforced_or_warn
-if ! kubectl get deployment traefik -n traefik &>/dev/null; then
+if ! kubectl get deployment traefik -n "${TRAEFIK_NAMESPACE:-traefik}" &>/dev/null; then
     echo "Hinweis: traefik-Deployment (Namespace traefik) nicht gefunden — Traefik ist"
     echo "         nicht installiert. Getestet wird trotzdem die reine"
     echo "         Ressourcenerzeugung (--traefik erzwungen)."
@@ -96,6 +95,30 @@ if run_create "create-namespace.sh --traefik --expose-ingress --yes $NS2 github.
             "$NS2" "https://example.org."
     else
         fail "Test-Pod in $NS2 wurde nicht Ready [kubectl describe pod/curltest -n $NS2 für Details]"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Test 3: Wechsel von --istio zu --traefik räumt die Istio-Reste auf
+# ---------------------------------------------------------------------------
+if kubectl get deployment istiod -n istio-system &>/dev/null; then
+    section "Test 3: Wechsel von --istio zu --traefik"
+    NS3="${PREFIX}-switch"
+    TEST_NAMESPACES+=("$NS3")
+    if run_create "create-namespace.sh --istio --yes $NS3 github.com" --istio --yes "$NS3" github.com \
+        && run_create "create-namespace.sh --traefik --yes $NS3" --traefik --yes "$NS3"; then
+        assert_eq "PSA enforce ist wieder restricted" "restricted" \
+            "$(kubectl get namespace "$NS3" -o jsonpath="{.metadata.labels['pod-security\.kubernetes\.io/enforce']}")"
+        assert_eq "istio-injection-Label ist entfernt" "" \
+            "$(kubectl get namespace "$NS3" -o jsonpath="{.metadata.labels['istio-injection']}")"
+        assert_not_get "VAP-Binding psa-guard ist entfernt" \
+            validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-$NS3"
+        assert_not_get "VAP-Binding exportto ist entfernt" \
+            validatingadmissionpolicybinding "closed-namespace-istio-exportto-$NS3"
+        assert_not_get "ServiceEntry ist entfernt" serviceentry allow-external-domain -n "$NS3"
+        assert_not_get "AuthorizationPolicy am Egress-Gateway ist entfernt" \
+            authorizationpolicy "closed-ns-$NS3" -n "${ISTIO_EGRESS_NAMESPACE}"
+        assert_not_get "NetworkPolicy allow-egress-gateway ist entfernt" networkpolicy allow-egress-gateway -n "$NS3"
     fi
 fi
 

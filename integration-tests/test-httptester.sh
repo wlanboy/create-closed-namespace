@@ -61,10 +61,7 @@ cleanup() {
         kill "$pid" 2>/dev/null
     done
     for ns in "${TEST_NAMESPACES[@]}"; do
-        kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
-        kubectl delete validatingadmissionpolicybinding "closed-namespace-istio-psa-guard-${ns}" \
-            --ignore-not-found >/dev/null 2>&1
-        rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
+        cleanup_test_namespace "$ns"
     done
     if [[ "$CREATED_TRAEFIK_NS" == "true" ]]; then
         kubectl delete namespace traefik --ignore-not-found --wait=false >/dev/null 2>&1
@@ -289,7 +286,10 @@ for MODE in "${MODES[@]}"; do
 
     if [[ "$MODE" == "istio" ]]; then
         INGRESS_HOST="app.${NS}.test"
-        cat <<EOF | kubectl apply -f - >/dev/null
+        # Gateway und VirtualService legt der Tenant selbst an (kubeconfig aus
+        # create-namespace.sh). Die exportTo-Policy verlangt dabei exportTo; der
+        # Ingress-Namespace muss enthalten sein, damit das Gateway die Route sieht.
+        if ! KUBECONFIG="$ROOT_DIR/namespaces/${NS}.kubeconfig" kubectl apply -f - >/dev/null <<EOF
 apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
@@ -309,6 +309,7 @@ metadata:
   namespace: $NS
 spec:
   hosts: ["$INGRESS_HOST"]
+  exportTo: [".", "${ISTIO_INGRESS_NAMESPACE:-istio-ingress}"]
   gateways: [app]
   http:
   - route:
@@ -316,6 +317,11 @@ spec:
         host: app.$NS.svc.cluster.local
         port: {number: 5000}
 EOF
+        then
+            fail "Tenant legt Gateway + VirtualService (exportTo '.', Ingress-Namespace) an"
+        else
+            pass "Tenant legt Gateway + VirtualService (exportTo '.', Ingress-Namespace) an"
+        fi
         GW_PORT=$(free_port)
         kubectl port-forward -n istio-ingress svc/istio-ingressgateway "$GW_PORT:80" >/dev/null 2>&1 &
         PF_PIDS+=("$!")
