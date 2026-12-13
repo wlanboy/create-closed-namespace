@@ -8,6 +8,29 @@ PASS=0
 FAIL=0
 FAILED_TESTS=()
 
+: "${ISTIO_EGRESS_NAMESPACE:=istio-egress}"
+
+# Räumt einen Test-Namespace samt der Objekte außerhalb des Namespace auf (wie
+# delete-namespace.sh, aber ohne auf das Löschen zu warten). $ROOT_DIR setzt das
+# aufrufende Testskript.
+cleanup_test_namespace() {
+    local ns="$1"
+    kubectl delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
+    kubectl delete validatingadmissionpolicybinding \
+        "closed-namespace-istio-psa-guard-${ns}" "closed-namespace-istio-exportto-${ns}" \
+        --ignore-not-found >/dev/null 2>&1
+    kubectl delete authorizationpolicy "closed-ns-${ns}" -n "$ISTIO_EGRESS_NAMESPACE" \
+        --ignore-not-found >/dev/null 2>&1
+    rm -f "$ROOT_DIR/namespaces/${ns}.kubeconfig"
+}
+
+# True, wenn ein Istio-Egress-Gateway läuft (gleiche Erkennung wie
+# create-namespace-istio.sh).
+egress_gateway_present() {
+    [[ -n "$(kubectl get service -n "$ISTIO_EGRESS_NAMESPACE" -l "istio=${ISTIO_EGRESS_SELECTOR:-egressgateway}" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)" ]]
+}
+
 pass() { echo "  OK   $1"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL $1"; FAIL=$((FAIL + 1)); FAILED_TESTS+=("$1"); }
 section() { echo ""; echo "=== $1 ==="; }
